@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+if [[ "$(uname -s)" != Darwin ]]; then echo "TwinTone requires macOS." >&2; exit 1; fi
+command -v uv >/dev/null || { echo "Install uv first (brew install uv)." >&2; exit 1; }
+if [[ ! -x .venv/bin/python ]]; then uv venv --python 3.13 .venv; fi
+if [[ ! -f .venv/ready || requirements.txt -nt .venv/ready ]]; then
+  uv pip install --python .venv/bin/python -r requirements.txt
+  touch .venv/ready
+fi
+app=.build/TwinTone.app
+exe="$app/Contents/MacOS/TwinTone"
+mkdir -p "$app/Contents/MacOS"
+if [[ ! -x .build/colors || native/Colors.m -nt .build/colors ]]; then
+ xcrun clang -fobjc-arc -framework Cocoa -framework ColorSync -framework CoreGraphics native/Colors.m -o .build/colors
+fi
+if [[ ! -x "$exe" || native/TwinTone.m -nt "$exe" || native/Info.plist -nt "$exe" ]]; then
+ cp native/Info.plist "$app/Contents/Info.plist"
+ xcrun clang -fobjc-arc -Wno-deprecated-declarations -framework VideoToolbox -framework Cocoa -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CoreGraphics native/TwinTone.m -o "$exe"
+ codesign -s - --force "$app"
+fi
+export PYTHONPATH="$PWD/src"
+case "${1:-}" in
+ test)
+   xcrun clang -I. -fobjc-arc -Wno-deprecated-declarations -framework VideoToolbox -framework Cocoa -framework AVFoundation -framework CoreMedia -framework QuartzCore -framework CoreGraphics tests/Controls.m -o .build/test-controls
+   .build/test-controls
+   exec .venv/bin/python -m unittest discover -s tests -v;;
+ build) exit 0;;
+ *) exec .venv/bin/python src/cli.py "$@";;
+esac

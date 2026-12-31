@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>TwinTone</string>
+<key>CFBundleName</key><string>TwinTone</string>
+<key>CFBundleIdentifier</key><string>io.github.zuozh11.twintone</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSCameraUsageDescription</key><string>同时测量两张色卡。只在本机处理，启用 --record 时保存窗口和 iPhone 视频，不录音。</string>
+<key>NSCameraUseContinuityCameraDeviceType</key><true/>
+</dict></plist>
