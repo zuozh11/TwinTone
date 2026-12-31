@@ -22,6 +22,11 @@ static NSInteger seq = 0;
 static void setupControls(void);
 static void paint(void);
 static CGFloat progress = 0;
+static NSInteger scalePercent = 75;
+static void setScale(NSInteger value);
+static NSView *zoomControls;
+static NSTextField *zoomLabel;
+static NSSize movieSize;
 static int got = 0;
 static void logline(NSString *t) {
     @synchronized(NSBundle.mainBundle) {
@@ -119,7 +124,7 @@ static long frames;
 static void saveWindow(void) {
     NSView *view = wins.lastObject.contentView;
     NSRect r = view.bounds;
-    int width = 2 * (int)NSWidth(r), height = 2 * (int)NSHeight(r);
+    int width = 2 * (int)movieSize.width, height = 2 * (int)movieSize.height;
     if (!windowWriter) {
         NSError *err = nil;
         windowWriter = [[AVAssetWriter alloc]
@@ -169,6 +174,10 @@ static void saveWindow(void) {
         kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
     CGColorSpaceRelease(rgb);
     if (ctx) {
+        CGContextSetRGBFillColor(ctx, .10, .115, .125, 1);
+        CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
+        CGContextTranslateCTM(ctx, round((width - 2 * NSWidth(r)) / 2),
+                              round((height - 2 * NSHeight(r)) / 2));
         CGContextScaleCTM(ctx, 2, 2);
         NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
         [view displayRectIgnoringOpacity:r inContext:gc];
@@ -237,6 +246,11 @@ static void fail(NSString *s) {
     return YES;
 }
 - (void)keyDown:(NSEvent *)e {
+    NSString *key = e.charactersIgnoringModifiers;
+    if ([key isEqual:@"-"] || [key isEqual:@"+"] || [key isEqual:@"="]) {
+        setScale(scalePercent + ([key isEqual:@"-"] ? -5 : 5));
+        return;
+    }
     if (e.isARepeat)
         return;
     if (e.keyCode == 53) {
@@ -262,6 +276,8 @@ static void label(NSString *s, CGFloat x, CGFloat y, CGFloat size, BOOL bold, NS
 @property int idx;
 @property NSRect board;
 @property CGFloat ppm;
+@property CGFloat baseWidth;
+@property BOOL alignRight;
 @end
 @implementation Scene
 - (BOOL)acceptsFirstMouse:(NSEvent *)e {
@@ -308,24 +324,26 @@ static void label(NSString *s, CGFloat x, CGFloat y, CGFloat size, BOOL bold, NS
         label(pairB, l + 274, bottom + 29, 16, YES, NSColor.whiteColor);
         label(winActive ? @"●   双路录制中    /    仅本机" : @"TwinTone", mid, top + 17, 16, YES,
               winActive ? accent : dim);
-        label(@"Esc    取消并恢复", mid, bottom - 43, 15, NO, dim);
+        label(@"Esc    取消并恢复", mid, bottom - 78, 13, NO, dim);
     }
+    CGFloat h = round(_board.size.width * .65);
+    NSRect patch = NSMakeRect(_board.origin.x, round(NSMidY(_board) - h / 2), _board.size.width, h);
     if (result || paper) {
         [[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:1] setFill];
-        NSRectFill(_board);
+        NSRectFill(patch);
         if (result && !whitePage)
             [pic drawInRect:NSMakeRect(_board.origin.x, NSMidY(_board) - _board.size.width * .3,
                                        _board.size.width, _board.size.width * .6)];
     } else
-        [boards[_idx] drawInRect:_board];
+        [boards[_idx] drawInRect:patch];
     NSString *title = _idx ? @"TwinTone    /    外接屏" : @"TwinTone    /    内屏基准";
     label([NSString stringWithFormat:@"%@      %@", title,
                                      (result || paper)
                                          ? @""
                                          : ((got & (1 << _idx)) ? @"已识别" : @"等待识别")],
           x, top + 16, 18, YES, (got & (1 << _idx)) ? accent : NSColor.whiteColor);
-    label(msg, x, bottom - 46, 20, YES, NSColor.whiteColor);
-    label(sub, x, bottom - 78, 15, NO, dim);
+    label(msg, x, bottom - 46, MIN(19, NSWidth(_board) / 20), YES, NSColor.whiteColor);
+    label(sub, x, bottom - 78, MIN(15, NSWidth(_board) / 23), NO, dim);
     [NSColor.darkGrayColor setFill];
     NSRectFill(NSMakeRect(_board.origin.x, bottom - 6, NSWidth(_board), 5));
     if (progress > 0) {
@@ -365,6 +383,10 @@ static Actions *actions;
 }
 - (void)press:(NSButton *)b {
     NSString *s = b.identifier;
+    if ([s isEqual:@"smaller"] || [s isEqual:@"larger"] || [s isEqual:@"actual"]) {
+        setScale([s isEqual:@"actual"] ? 100 : scalePercent + ([s isEqual:@"smaller"] ? -5 : 5));
+        return;
+    }
     [debounce invalidate];
     if ([s hasPrefix:@"warm/"] || [s hasPrefix:@"tint/"]) {
         NSInteger *value = [s hasPrefix:@"warm/"] ? &warm : &tint;
@@ -443,6 +465,49 @@ static NSTextField *stepRow(NSString *axis, NSString *name, int y) {
     value.alignment = NSTextAlignmentCenter;
     return value;
 }
+static void setScale(NSInteger value) {
+    scalePercent = MIN(100, MAX(50, value));
+    for (NSWindow *w in wins) {
+        Scene *v = w.contentView;
+        CGFloat width = round(v.baseWidth * scalePercent / 100.);
+        NSRect f = w.frame;
+        CGFloat change = width - NSWidth(v.board);
+        if (v.alignRight)
+            f.origin.x -= change;
+        f.size.width += change;
+        NSRect avail = w.screen.visibleFrame;
+        if (w.screen)
+            f.origin.x = MAX(NSMinX(avail), MIN(f.origin.x, NSMaxX(avail) - NSWidth(f)));
+        v.board = NSMakeRect(24, 100, width, NSHeight(v.board));
+        [w setFrame:f display:NO];
+        if (v.idx) {
+            [controls setFrameOrigin:NSMakePoint(NSMaxX(v.board) + 46, NSMidY(v.board) - 111)];
+            [zoomControls setFrameOrigin:NSMakePoint(NSMaxX(v.board) + 46, 41)];
+        }
+    }
+    zoomLabel.stringValue = [NSString stringWithFormat:@"%ld%%", (long)scalePercent];
+    paint();
+}
+static void addZoomControls(void) {
+    if (!actions)
+        actions = [Actions new];
+    Scene *v = wins.lastObject.contentView;
+    movieSize = v.bounds.size;
+    zoomControls = [[NSView alloc] initWithFrame:NSMakeRect(NSMaxX(v.board) + 46, 41, 332, 40)];
+    zoomControls.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    [v addSubview:zoomControls];
+    controls = zoomControls;
+    caption(@"色卡大小", 4, 8, 71);
+    button(@"−", @"smaller", 78, 1, 48);
+    zoomLabel = caption(@"", 126, 8, 72);
+    zoomLabel.alignment = NSTextAlignmentCenter;
+    zoomLabel.font = [NSFont monospacedDigitSystemFontOfSize:15 weight:NSFontWeightSemibold];
+    button(@"+", @"larger", 198, 1, 48);
+    button(@"原大", @"actual", 256, 1, 76);
+    controls = nil;
+    setScale(scalePercent);
+}
+
 static void setupControls(void) {
     [controls removeFromSuperview];
     controls = nil;
@@ -736,6 +801,8 @@ int main(int argc, const char **argv) {
                     initWithFrame:NSMakeRect(0, 0, rect.size.width, rect.size.height)];
                 v.idx = i;
                 v.ppm = ppm;
+                v.baseWidth = width;
+                v.alignRight = left;
                 v.board = NSMakeRect(24, 100, width, width * .65);
                 w.movableByWindowBackground = YES;
                 w.level = NSFloatingWindowLevel;
@@ -754,6 +821,9 @@ int main(int argc, const char **argv) {
             return 3;
         pic = [[NSImage alloc]
             initWithContentsOfFile:[root stringByAppendingPathComponent:@"compare.png"]];
+        warm = [config[@"warm"] integerValue];
+        tint = [config[@"tint"] integerValue];
+        addZoomControls();
         [NSApp activateIgnoringOtherApps:YES];
         for (NSWindow *w in wins)
             [w orderFrontRegardless];

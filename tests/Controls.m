@@ -22,6 +22,14 @@ int main() {
         v.idx = 1;
         p.contentView = v;
         wins = [NSMutableArray arrayWithObject:p];
+        v.baseWidth = 660;
+        addZoomControls();
+        assert(NSWidth(v.board) == 495 && [zoomLabel.stringValue isEqual:@"75%"]);
+        setScale(10);
+        assert(NSWidth(v.board) == 330);
+        setScale(120);
+        assert(NSWidth(v.board) == 660);
+        setScale(75);
         mode = @"white";
         setupControls();
         press(@"warm/-10");

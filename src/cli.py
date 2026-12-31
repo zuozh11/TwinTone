@@ -27,7 +27,16 @@ def main():
         metavar="PERCENT",
         help="Reuse a known MacBook brightness and begin at paper white",
     )
+    ap.add_argument(
+        "--paper",
+        nargs=2,
+        metavar=("WARM", "TINT"),
+        type=int,
+        help="Resume paper offsets, each in -100..100",
+    )
     args = ap.parse_args()
+    if args.paper and (args.command != "run" or max(map(abs, args.paper)) > 100):
+        ap.error("Invalid offsets")
     if args.resume_level is not None and (
         args.command != "run" or not 15 <= args.resume_level <= 100
     ):
@@ -59,6 +68,8 @@ def main():
             return
         if args.resume_level is not None:
             s["resume_level"] = args.resume_level / 100
+        if args.paper:
+            s["warm"], s["tint"] = args.paper
         s["record"] = args.record
         s["demo"] = False
     folder = Path(tempfile.mkdtemp(prefix="session-", dir=STATE))

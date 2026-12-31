@@ -103,7 +103,7 @@ def read(label, index, pr, stage, detail, first=False):
     last = 0
     lost = 0
     clips = []
-    while clock() - t < (180 if first else 45):
+    while clock() - t < (1800 if first else 75):
         im = frame()
         flags, v, loc = detect(im, True)
         if clock() - last > 1.5:
@@ -323,7 +323,7 @@ poll.last = 0
 
 
 def adjust(rig):
-    values = (0, 0)
+    values = (rig.state.get("warm", 0), rig.state.get("tint", 0))
     preview = rig.original
     resume = rig.state.get("resume_level")
 
@@ -544,10 +544,17 @@ def worker():
         if active(rig.b) != rig.original:
             raise RuntimeError("Initial profile changed")
         if s["record"]:
-            send(title="正在连接 iPhone", hint="等待连续互通相机输出稳定画面", got=0)
-            for _ in range(22):
-                frame()
-            send(record=True, title="正在验证两路录像", got=0)
+            read(
+                "等待你准备好，取景稳定后自动开始",
+                0,
+                0,
+                "01    等待就绪",
+                "仅预览，尚未开始录制",
+                True,
+            )
+            send(
+                record=True, title="正在验证两路录像", detail="已对准，开始录制", got=3
+            )
             for _ in range(65):
                 check()
                 text = Path("ui.log").read_text()
