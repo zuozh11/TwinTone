@@ -11,7 +11,7 @@ static AVCaptureSession *session;
 static NSTask *child;
 static NSFileHandle *sink;
 static atomic_bool need;
-static BOOL closing = NO, done = NO, demo = NO, allowRecording = NO, whitePage = NO;
+static BOOL closing = NO, done = NO, demo = NO, whitePage = NO;
 static NSDictionary *config;
 static NSString *mode = @"capture";
 static NSView *controls;
@@ -34,7 +34,6 @@ static BOOL acceptedICC = YES, samePaper = NO;
 static void setScale(NSInteger value);
 static NSView *zoomControls;
 static NSTextField *zoomLabel;
-static NSSize movieSize;
 static int got = 0;
 static void logline(NSString *t) {
     @synchronized(NSBundle.mainBundle) {
@@ -47,173 +46,22 @@ static void logline(NSString *t) {
     }
 }
 static dispatch_queue_t camQ;
-static AVAssetWriter *writer;
-static AVAssetWriterInput *videoInput;
-static AVAssetWriterInputPixelBufferAdaptor *adapt;
-static BOOL recording = NO;
-static CMTime startPTS;
-static void writeFrame(CMSampleBufferRef frame) {
-    if (!recording)
-        return;
-    CVPixelBufferRef px = CMSampleBufferGetImageBuffer(frame);
-    CMTime t = CMSampleBufferGetPresentationTimeStamp(frame);
-    if (!writer) {
-        NSString *movie = [root stringByAppendingPathComponent:@"iphone.mov"];
-        NSError *e = nil;
-        writer = [[AVAssetWriter alloc] initWithURL:[NSURL fileURLWithPath:movie]
-                                           fileType:AVFileTypeQuickTimeMovie
-                                              error:&e];
-        if (!writer) {
-            logline(@"recording could not start");
-            recording = NO;
-            return;
-        }
-        NSDictionary *settings = @{
-            AVVideoCodecKey : AVVideoCodecTypeH264,
-            AVVideoWidthKey : @(CVPixelBufferGetWidth(px)),
-            AVVideoHeightKey : @(CVPixelBufferGetHeight(px)),
-            AVVideoCompressionPropertiesKey : @{
-                AVVideoAverageBitRateKey : @16000000,
-                AVVideoAllowFrameReorderingKey : @NO,
-                AVVideoMaxKeyFrameIntervalKey : @30
-            }
-        };
-        videoInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
-                                                        outputSettings:settings];
-        videoInput.expectsMediaDataInRealTime = YES;
-        adapt = [AVAssetWriterInputPixelBufferAdaptor
-            assetWriterInputPixelBufferAdaptorWithAssetWriterInput:videoInput
-                                       sourcePixelBufferAttributes:nil];
-        if (![writer canAddInput:videoInput]) {
-            logline(@"recording input unavailable");
-            recording = NO;
-            return;
-        }
-        [writer addInput:videoInput];
-        if (![writer startWriting]) {
-            logline(@"writer unavailable");
-            recording = NO;
-            return;
-        }
-        startPTS = t;
-        [writer startSessionAtSourceTime:t];
-        logline(
-            [NSString stringWithFormat:@"record started %.4f", NSDate.date.timeIntervalSince1970]);
-    }
-    if (videoInput.readyForMoreMediaData && ![adapt appendPixelBuffer:px withPresentationTime:t]) {
-        logline(
-            [NSString stringWithFormat:@"recorder error %@", writer.error.localizedDescription]);
-        recording = NO;
-    }
-}
-static void finishVideo(void) {
-    dispatch_async(camQ, ^{
-      recording = NO;
-      if (writer.status == AVAssetWriterStatusWriting) {
-          [videoInput markAsFinished];
-          [writer finishWritingWithCompletionHandler:^{
-            logline([NSString stringWithFormat:@"record finished %ld %.4f", (long)writer.status,
-                                               NSDate.date.timeIntervalSince1970]);
-          }];
-      }
-    });
-}
-
 static NSImage *cameraImage;
 static NSString *phase = @"00   /   准备", *detail = @"等待两张色卡入镜", *pairA = @"内屏背光",
                 *pairB = @"外屏固定";
-static AVAssetWriter *windowWriter;
-static AVAssetWriterInput *windowInput;
-static AVAssetWriterInputPixelBufferAdaptor *pool;
-static double winStart;
-static BOOL winActive = NO;
 static NSTimer *refresh;
-static long frames;
-static void saveWindow(void) {
-    NSView *view = wins.lastObject.contentView;
-    NSRect r = view.bounds;
-    int width = 2 * (int)movieSize.width, height = 2 * (int)movieSize.height;
-    if (!windowWriter) {
-        NSError *err = nil;
-        windowWriter = [[AVAssetWriter alloc]
-            initWithURL:[NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"window.mov"]]
-               fileType:AVFileTypeQuickTimeMovie
-                  error:&err];
-        NSDictionary *settings = @{
-            AVVideoCodecKey : AVVideoCodecTypeH264,
-            AVVideoWidthKey : @(width),
-            AVVideoHeightKey : @(height),
-            AVVideoCompressionPropertiesKey : @{
-                AVVideoAverageBitRateKey : @10500000,
-                AVVideoAllowFrameReorderingKey : @NO,
-                AVVideoMaxKeyFrameIntervalKey : @24
-            }
-        };
-        windowInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
-                                                         outputSettings:settings];
-        windowInput.expectsMediaDataInRealTime = YES;
-        pool = [AVAssetWriterInputPixelBufferAdaptor
-            assetWriterInputPixelBufferAdaptorWithAssetWriterInput:windowInput
-                                       sourcePixelBufferAttributes:@{
-                                           (id)kCVPixelBufferPixelFormatTypeKey :
-                                               @(kCVPixelFormatType_32BGRA),
-                                           (id)kCVPixelBufferWidthKey : @(width),
-                                           (id)kCVPixelBufferHeightKey : @(height),
-                                           (id)kCVPixelBufferCGBitmapContextCompatibilityKey : @YES
-                                       }];
-        [windowWriter addInput:windowInput];
-        if (![windowWriter startWriting]) {
-            logline(@"window writer failed");
-            return;
-        }
-        [windowWriter startSessionAtSourceTime:kCMTimeZero];
-        winStart = CACurrentMediaTime();
-        logline([NSString stringWithFormat:@"window started %d x %d", width, height]);
-    }
-    if (!windowInput.readyForMoreMediaData || !pool.pixelBufferPool)
-        return;
-    CVPixelBufferRef pb = NULL;
-    if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool.pixelBufferPool, &pb) != kCVReturnSuccess)
-        return;
-    CVPixelBufferLockBaseAddress(pb, 0);
-    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(
-        CVPixelBufferGetBaseAddress(pb), width, height, 8, CVPixelBufferGetBytesPerRow(pb), rgb,
-        kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
-    CGColorSpaceRelease(rgb);
-    if (ctx) {
-        CGContextSetRGBFillColor(ctx, .10, .115, .125, 1);
-        CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
-        CGContextTranslateCTM(ctx, round((width - 2 * NSWidth(r)) / 2),
-                              round((height - 2 * NSHeight(r)) / 2));
-        CGContextScaleCTM(ctx, 2, 2);
-        NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
-        [view displayRectIgnoringOpacity:r inContext:gc];
-        CGContextRelease(ctx);
-    }
-    CVPixelBufferUnlockBaseAddress(pb, 0);
-    if ([pool appendPixelBuffer:pb
-            withPresentationTime:CMTimeMakeWithSeconds(CACurrentMediaTime() - winStart, 60000)])
-        frames++;
-    CVPixelBufferRelease(pb);
-}
-static void stopWindow(void) {
-    winActive = NO;
-    [refresh invalidate];
-    if (windowWriter.status == AVAssetWriterStatusWriting) {
-        [windowInput markAsFinished];
-        [windowWriter finishWritingWithCompletionHandler:^{
-          logline([NSString stringWithFormat:@"window finished %ld (%ld frames)",
-                                             (long)windowWriter.status, frames]);
-        }];
-    }
-}
+static BOOL cameraStopped = NO;
 
 static void paint(void) {
     for (NSWindow *w in wins)
         [w.contentView setNeedsDisplay:YES];
 }
 static void stopCam(void) {
+    if (cameraStopped)
+        return;
+    cameraStopped = YES;
+    [refresh invalidate];
+    cameraImage = nil;
     if (session.running)
         dispatch_async(dispatch_get_global_queue(0, 0), ^{
           [session stopRunning];
@@ -342,8 +190,7 @@ static void label(NSString *s, CGFloat x, CGFloat y, CGFloat size, BOOL bold, NS
         NSRectFill(NSMakeRect(l + 24, bottom + 70, 328, 1));
         label(pairA, l + 98, bottom + 29, 16, YES, NSColor.whiteColor);
         label(pairB, l + 274, bottom + 29, 16, YES, NSColor.whiteColor);
-        label(winActive ? @"●   双路录制中    /    仅本机" : @"TwinTone", mid, top + 17, 16, YES,
-              winActive ? accent : dim);
+        label(@"TwinTone", mid, top + 17, 16, YES, dim);
         label(@"Esc    取消并恢复", mid, bottom - 78, 13, NO, dim);
     }
     CGFloat h = round(_board.size.width * .65);
@@ -537,7 +384,6 @@ static void addZoomControls(void) {
     if (!actions)
         actions = [Actions new];
     Scene *v = wins.lastObject.contentView;
-    movieSize = v.bounds.size;
     zoomControls = [[NSView alloc] initWithFrame:NSMakeRect(NSMaxX(v.board) + 46, 41, 332, 40)];
     zoomControls.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     [v addSubview:zoomControls];
@@ -613,12 +459,6 @@ static void update(NSString *line) {
     if (!o)
         return;
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (o[@"record"] && allowRecording) {
-          winActive = YES;
-          dispatch_async(camQ, ^{
-            recording = YES;
-          });
-      }
       phase = o[@"phase"] ?: phase;
       if (!o[@"ack"] || [o[@"ack"] integerValue] == seq)
           detail = o[@"detail"] ?: detail;
@@ -635,11 +475,7 @@ static void update(NSString *line) {
                                                                               idx, j]]];
       }
       if (o[@"stop"]) {
-          stopWindow();
-          if (camQ)
-              finishVideo();
           stopCam();
-          cameraImage = nil;
       }
       if (o[@"accepted"])
           acceptedICC = [o[@"accepted"] boolValue];
@@ -680,7 +516,6 @@ static void update(NSString *line) {
 - (void)captureOutput:(AVCaptureOutput *)o
     didOutputSampleBuffer:(CMSampleBufferRef)sample
            fromConnection:(AVCaptureConnection *)c {
-    writeFrame(sample);
     static double lastView = 0;
     static atomic_bool pending;
     double now = CACurrentMediaTime();
@@ -690,7 +525,8 @@ static void update(NSString *line) {
         CGImageRef img = NULL;
         if (VTCreateCGImageFromCVPixelBuffer(image, NULL, &img) == noErr) {
             dispatch_async(dispatch_get_main_queue(), ^{
-              cameraImage = [[NSImage alloc] initWithCGImage:img size:NSZeroSize];
+              if (!cameraStopped)
+                  cameraImage = [[NSImage alloc] initWithCGImage:img size:NSZeroSize];
               CGImageRelease(img);
               atomic_store(&pending, false);
             });
@@ -761,8 +597,6 @@ static void update(NSString *line) {
                                               repeats:YES
                                                 block:^(NSTimer *timer) {
                                                   [wins.lastObject.contentView setNeedsDisplay:YES];
-                                                  if (winActive)
-                                                      saveWindow();
                                                 }];
     msg = @"正在连接 iPhone";
     sub = @"后置镜头对准两张色卡，四角小方块都要入镜    ·    Esc 取消";
@@ -826,7 +660,8 @@ int main(int argc, const char **argv) {
         if (!config)
             return 2;
         demo = [config[@"demo"] boolValue];
-        allowRecording = [config[@"record"] boolValue];
+        if ([config[@"record"] boolValue])
+            return 2;
         [NSApplication sharedApplication];
         static App *app;
         app = [App new];

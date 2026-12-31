@@ -7,6 +7,6 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSCameraUsageDescription</key><string>同时测量两张色卡。只在本机处理，启用 --record 时保存窗口和 iPhone 视频，不录音。</string>
+<key>NSCameraUsageDescription</key><string>同时测量两张色卡。仅在本机处理实时画面，不保存视频。</string>
 <key>NSCameraUseContinuityCameraDeviceType</key><true/>
 </dict></plist>

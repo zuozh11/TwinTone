@@ -29,6 +29,24 @@ class Fixture(unittest.TestCase):
         engine.prep()
         cards.generate()
 
+    def test_recording_disabled(self):
+        with (
+            patch("sys.argv", ["twintone", "run", "--record"]),
+            patch.object(cli, "snapshot") as snapshot,
+            patch("sys.stderr"),
+        ):
+            with self.assertRaises(SystemExit) as exc:
+                cli.main()
+            self.assertEqual(exc.exception.code, 2)
+            snapshot.assert_not_called()
+        Path("initial.json").write_text(json.dumps({"record": True}))
+        with (
+            patch.object(worker, "Rig") as rig,
+            self.assertRaisesRegex(RuntimeError, "Recording disabled"),
+        ):
+            worker.worker()
+        rig.assert_not_called()
+
     def test_restart(self):
         sessions = []
 
@@ -55,7 +73,6 @@ class Fixture(unittest.TestCase):
                 [
                     "twintone",
                     "run",
-                    "--record",
                     "--paper",
                     "4",
                     "-5",
@@ -72,9 +89,7 @@ class Fixture(unittest.TestCase):
                 os.umask(mask)
         self.assertEqual(len(sessions), 2)
         self.assertEqual(sessions[0]["warm"], 4)
-        self.assertEqual(
-            sessions[1], {"demo": False, "profile": "stub", "scale": 60, "record": True}
-        )
+        self.assertEqual(sessions[1], {"demo": False, "profile": "stub", "scale": 60})
 
     def test_slider_axes(self):
         for warm, tint, ch in [(100, 0, 2), (-100, 0, 0), (0, 100, 1)]:

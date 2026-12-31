@@ -19,9 +19,6 @@ def main():
     )
     ap.add_argument("command", choices=["run", "check", "restore", "demo"])
     ap.add_argument(
-        "--record", action="store_true", help="save window + camera recordings locally"
-    )
-    ap.add_argument(
         "--resume-level",
         type=float,
         metavar="PERCENT",
@@ -76,7 +73,6 @@ def run_locked(args):
                 s["resume_level"] = args.resume_level / 100
             if args.paper:
                 s["warm"], s["tint"] = args.paper
-            s["record"] = args.record
             s["demo"] = False
         folder = Path(tempfile.mkdtemp(prefix="session-", dir=STATE))
         s["scale"] = scale

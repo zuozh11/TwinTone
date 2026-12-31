@@ -552,6 +552,8 @@ def review(rig, paper, selected, proposed):
 
 def worker():
     s = json.loads(Path("initial.json").read_text())
+    if s.get("record"):
+        raise RuntimeError("Recording disabled. Start a new session without --record.")
     rig = Rig(s)
     committed = False
     dirty = False
@@ -559,31 +561,15 @@ def worker():
         rig.guard()
         if active(rig.b) != rig.original:
             raise RuntimeError("Initial profile changed")
-        if s["record"]:
+        if "resume_level" not in s:
             read(
                 "等待你准备好，取景稳定后自动开始",
                 0,
                 0,
                 "01    等待就绪",
-                "仅预览，尚未开始录制",
+                "请保持手机平稳",
                 True,
             )
-            send(
-                record=True, title="正在验证两路录像", detail="已对准，开始录制", got=3
-            )
-            for _ in range(65):
-                check()
-                text = Path("ui.log").read_text()
-                if "recorder error" in text:
-                    raise RuntimeError("Camera video writer failed")
-                if all(
-                    p.exists() and p.stat().st_size > 32000
-                    for p in (Path("window.mov"), Path("iphone.mov"))
-                ):
-                    break
-                time.sleep(0.1)
-            else:
-                raise RuntimeError("Dual recording did not start")
         dirty = True
         paper = adjust(rig)
         chosen, proposed = calibrate(rig, paper)
@@ -613,7 +599,7 @@ if __name__ == "__main__":
         Path("result.json").write_text(
             json.dumps({"state": "Restart" if restart else "Cancelled"})
         )
-    except Exception:  # noqa: BLE001 - log failures and finish both recordings
+    except Exception:  # noqa: BLE001 - log failures before exiting
         traceback.print_exc()
         send(
             title="校色中断，请查看终端日志",
@@ -623,10 +609,4 @@ if __name__ == "__main__":
         )
         time.sleep(2)
     send(stop=True)
-    if "record started" in Path("ui.log").read_text():
-        for _ in range(55):
-            text = Path("ui.log").read_text()
-            if "record finished" in text and "window finished" in text:
-                break
-            time.sleep(0.1)
     send(exit=True)

@@ -1,5 +1,7 @@
 # TwinTone
 
+> **Do not use recording in older builds.** A Mac restarted during video encoder testing. This version removes recording and rejects `--record`. Update your checkout and avoid older recording scripts.
+
 Match an external SDR monitor to your MacBook with an iPhone. TwinTone compares both screens in the same video frame, lets you set a visual white match, and tests a candidate ICC profile on colors held out of training.
 
 [中文](README.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
@@ -19,7 +21,7 @@ cd TwinTone
 
 The first build uses uv to provision Python 3.13, NumPy and headless OpenCV. The launcher signs the native app locally. Use `./twintone demo` to preview the interface on two screens without using the camera.
 
-Drag the windows closer together. Adjust both targets in 5% steps using the minus and plus buttons or keyboard shortcuts. Default 75%, range 50–100%. Keep the framing and target size fixed during a measurement. 重新开始 restores the starting settings and starts a fresh measurement with the same chart size and recording preference.
+Drag the windows closer together. Adjust both targets in 5% steps using the minus and plus buttons or keyboard shortcuts. Default 75%, range 50–100%. Keep the framing and target size fixed during a measurement. 重新开始 restores the starting settings and starts a fresh measurement with the same chart size.
 
 1. Allow camera access. Hold the locked iPhone horizontally with both charts in view. A stand helps. TwinTone disables automatic brightness and adjusts only the MacBook panel, starting at 100% and stepping down for up to four pairs of white and gray measurements. Monitor brightness stays fixed. If the reference is still dimmer at maximum, the app reports the limit.
 2. Fine-tune the MacBook backlight with 内屏亮度. Its reset button restores the measured level. Adjust the white fields by eye using the cool/warm and green/magenta controls. Use ±10 for large steps and ±1 for fine changes. 重置 resets one row and 全部重置 resets brightness and both offsets. 返回重测亮度 repeats the brightness step without losing your offsets. Click 确认并继续 to proceed.
@@ -28,7 +30,7 @@ Drag the windows closer together. Adjust both targets in 5% steps using the minu
 
 ## Privacy and recovery
 
-By default the camera stream stays in memory. The optional `./twintone run --record` writes the full camera feed and app window as two silent local movies, from stable framing through paper white adjustment and the initial result screen. Keep private material out of frame. Session files in `.runs/` include display identifiers, paths and measured colors. Keep that directory private. No images or metrics are sent to a server by the app.
+Camera frames are processed locally in memory. No video is recorded. Session files in `.runs/` include display identifiers, paths and measured colors. Keep that directory private. No images or metrics are sent to a server by the app.
 
 If interrupted, reconnect the same screens and run `./twintone restore` in the same checkout to recover the latest run’s initial profile and brightness settings. Keep the original profile and session files available. Avoid changing profiles, switching HDR or disconnecting screens during a run.
 
