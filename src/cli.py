@@ -43,8 +43,12 @@ def main():
         ap.error("--resume-level requires run and a percentage in 15..100")
     os.umask(0o077)
     STATE.mkdir(exist_ok=True)
-    lock = (STATE / "session.lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (STATE / "session.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_locked(args)
+
+
+def run_locked(args):
     latest = STATE / "latest"
     if args.command == "restore":
         p = STATE / latest.read_text().strip()
@@ -58,40 +62,56 @@ def main():
         Rig(state).restore()
         print("Restored the original ICC and brightness settings.")
         return
-    if args.command == "demo":
-        s = {"displays": screens(), "brightness": [0.8, 0.8], "demo": True}
-    else:
-        s = snapshot()
-        paper_white(s["profile"], 0, 0, "TwinTone preflight")
-        print("Two displays, native panel controls and matrix ICC verified.")
-        if args.command == "check":
-            return
-        if args.resume_level is not None:
-            s["resume_level"] = args.resume_level / 100
-        if args.paper:
-            s["warm"], s["tint"] = args.paper
-        s["record"] = args.record
-        s["demo"] = False
-    folder = Path(tempfile.mkdtemp(prefix="session-", dir=STATE))
-    os.chdir(folder)
-    Path("initial.json").write_text(json.dumps(s))
-    for f in ["ui.log", "engine.log"]:
-        Path(f).touch()
-    prep()
-    generate()
-    print("Session:", folder, flush=True)
-    if not s["demo"]:
-        latest.write_text(folder.name)
-    subprocess.run(
-        ["open", "-W", "-n", str(ROOT / ".build/TwinTone.app"), "--args", str(folder)],
-        check=True,
-    )
-    if not s["demo"]:
-        if not Path("result.json").exists():
-            raise RuntimeError(
-                "No accepted result. Check engine.log and ui.log. Use ./twintone restore if needed."
-            )
-        print(json.loads(Path("result.json").read_text())["state"])
+    scale = 75
+    while True:
+        if args.command == "demo":
+            s = {"displays": screens(), "brightness": [0.8, 0.8], "demo": True}
+        else:
+            s = snapshot()
+            paper_white(s["profile"], 0, 0, "TwinTone preflight")
+            print("Two displays, native panel controls and matrix ICC verified.")
+            if args.command == "check":
+                return
+            if args.resume_level is not None:
+                s["resume_level"] = args.resume_level / 100
+            if args.paper:
+                s["warm"], s["tint"] = args.paper
+            s["record"] = args.record
+            s["demo"] = False
+        folder = Path(tempfile.mkdtemp(prefix="session-", dir=STATE))
+        s["scale"] = scale
+        os.chdir(folder)
+        Path("initial.json").write_text(json.dumps(s))
+        for f in ["ui.log", "engine.log"]:
+            Path(f).touch()
+        prep()
+        generate()
+        print("Session:", folder, flush=True)
+        if not s["demo"]:
+            latest.write_text(folder.name)
+        subprocess.run(
+            [
+                "open",
+                "-W",
+                "-n",
+                str(ROOT / ".build/TwinTone.app"),
+                "--args",
+                str(folder),
+            ],
+            check=True,
+        )
+        if not s["demo"]:
+            if not Path("result.json").exists():
+                raise RuntimeError(
+                    "No accepted result. Check engine.log and ui.log. Use ./twintone restore if needed."
+                )
+            state = json.loads(Path("result.json").read_text())["state"]
+            print(state, flush=True)
+            if state == "Restart":
+                scale = int(Path("scale.txt").read_text())
+                args.resume_level = args.paper = None
+                continue
+        return
 
 
 if __name__ == "__main__":

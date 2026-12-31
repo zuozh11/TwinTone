@@ -352,7 +352,9 @@ def adjust(rig):
         else:
             state = sync(rig)
         preview = render(values, preview)
+        measured = requested = rig.level[0]
         send(
+            baseline=measured,
             mode="white",
             detail=state,
             title="微调外屏，直到两边的纸白一致",
@@ -380,12 +382,22 @@ def adjust(rig):
                     got=0,
                 )
                 break
+            level = float(e.get("level", requested))
+            if level != requested:
+                if not 0.0 < level <= 1.0:
+                    raise ValueError("Invalid brightness")
+                rig.setlevel(0, level)
+                requested = level
+                send(bars=bars(rig))
             if target != values:
                 send(detail="正在应用纸白调整…")
                 preview = render(target, preview)
                 values = target
             send(detail="已应用，左右比较白色", ack=e.get("seq", 0))
             if cmd == "confirm":
+                report["brightness"] = dict(
+                    report["brightness"], automated=measured, selected=rig.level[0]
+                )
                 report["paper"] = values
                 save()
                 send(
@@ -594,7 +606,10 @@ if __name__ == "__main__":
     try:
         worker()
     except Cancel:
-        Path("result.json").write_text(json.dumps(dict(state="Cancelled")))
+        restart = action.exists() and action.read_text().strip() == "restart"
+        Path("result.json").write_text(
+            json.dumps(dict(state="Restart" if restart else "Cancelled"))
+        )
     except Exception:
         traceback.print_exc()
         send(

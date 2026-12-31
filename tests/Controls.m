@@ -2,7 +2,7 @@
 #import "native/TwinTone.m"
 #undef main
 static void press(NSString *key) {
-    for (NSControl *v in controls.subviews)
+    for (NSControl *v in [controls.subviews arrayByAddingObjectsFromArray:zoomControls.subviews])
         if ([v.identifier isEqual:key]) {
             [actions press:(NSButton *)v];
             return;
@@ -32,6 +32,11 @@ int main() {
         setScale(75);
         mode = @"white";
         setupControls();
+        brightness.doubleValue = .723;
+        [actions change:brightness];
+        assert(level == .723);
+        press(@"level/reset");
+        assert(level == baseline);
         press(@"warm/-10");
         press(@"warm/1");
         press(@"tint/10");
@@ -55,6 +60,8 @@ int main() {
         assert(warmValue.integerValue == -10 && tintValue.integerValue == 1);
         press(@"confirm");
         assert([mode isEqual:@"result"]);
+        press(@"restart");
+        assert([mode isEqual:@"white"] && !warm && !tint && level == baseline);
         return 0;
     }
 }

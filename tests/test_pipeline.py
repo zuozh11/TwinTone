@@ -10,6 +10,7 @@ import cv2 as cv
 import numpy as np
 
 import cards
+import cli
 import engine
 import worker
 from icc import TOOL, paper_white, tags
@@ -27,6 +28,53 @@ class Fixture(unittest.TestCase):
         subprocess.run([TOOL, "fixture", self.src], check=True)
         engine.prep()
         cards.generate()
+
+    def test_restart(self):
+        sessions = []
+
+        def launch(args, check):
+            folder = Path(args[-1])
+            self.assertEqual(folder, Path.cwd())
+            sessions.append(json.loads(Path("initial.json").read_text()))
+            Path("scale.txt").write_text("60")
+            Path("result.json").write_text(
+                json.dumps({"state": "Restart" if len(sessions) == 1 else "Cancelled"})
+            )
+
+        with (
+            patch.multiple(
+                cli,
+                STATE=Path.cwd() / "runs",
+                snapshot=lambda: {"profile": "stub"},
+                paper_white=lambda *args: None,
+                generate=lambda: None,
+                prep=lambda: None,
+            ),
+            patch(
+                "sys.argv",
+                [
+                    "twintone",
+                    "run",
+                    "--record",
+                    "--paper",
+                    "4",
+                    "-5",
+                    "--resume-level",
+                    "83",
+                ],
+            ),
+            patch("subprocess.run", launch),
+        ):
+            mask = os.umask(0o077)
+            try:
+                cli.main()
+            finally:
+                os.umask(mask)
+        self.assertEqual(len(sessions), 2)
+        self.assertEqual(sessions[0]["warm"], 4)
+        self.assertEqual(
+            sessions[1], {"demo": False, "profile": "stub", "scale": 60, "record": True}
+        )
 
     def test_slider_axes(self):
         for warm, tint, ch in [(100, 0, 2), (-100, 0, 0), (0, 100, 1)]:
@@ -137,9 +185,9 @@ class Fixture(unittest.TestCase):
 
         events = iter(
             [
-                dict(cmd="white", warm=3, tint=-2),
+                dict(cmd="white", warm=3, tint=-2, level=0.65),
                 dict(cmd="remeasure", warm=3, tint=-2),
-                dict(cmd="confirm", warm=3, tint=-2),
+                dict(cmd="confirm", warm=3, tint=-2, level=0.78),
                 dict(cmd="original"),
                 dict(cmd="after"),
                 dict(cmd="keep"),
@@ -171,6 +219,11 @@ class Fixture(unittest.TestCase):
                 self.assertFalse(worker.report["accepted"])
                 self.assertEqual(len(worker.report["brightness_runs"]), 2)
                 self.assertEqual(worker.report["paper"], (3, -2))
+                self.assertEqual(r.level, [0.78, 0.9])
+                self.assertEqual(worker.report["brightness"]["selected"], 0.78)
+                self.assertNotEqual(
+                    worker.report["brightness_runs"][-1]["selected"], 0.78
+                )
 
     def test_end_to_end(self):
         self.simulate(False)

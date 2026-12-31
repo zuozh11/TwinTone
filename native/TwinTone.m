@@ -18,6 +18,13 @@ static NSView *controls;
 static NSInteger warm, tint;
 static NSTextField *warmValue, *tintValue;
 static NSTimer *debounce;
+static NSSlider *brightness;
+static NSTextField *levelLabel;
+static double baseline = .8, level = .8;
+static void showLevel(void) {
+    brightness.doubleValue = level;
+    levelLabel.stringValue = [NSString stringWithFormat:@"%.1f%%", level * 100];
+}
 static NSInteger seq = 0;
 static void setupControls(void);
 static void paint(void);
@@ -221,12 +228,23 @@ static void signalAction(NSString *s) {
         return;
     }
     closing = YES;
+    [debounce invalidate];
+    if ([s isEqual:@"restart"]) {
+        NSString *scale = [NSString stringWithFormat:@"%ld", (long)scalePercent];
+        if (![scale writeToFile:[root stringByAppendingPathComponent:@"scale.txt"]
+                     atomically:YES
+                       encoding:NSUTF8StringEncoding
+                          error:nil]) {
+            closing = NO;
+            return;
+        }
+    }
     [s writeToFile:[root stringByAppendingPathComponent:@"action"]
         atomically:YES
           encoding:NSUTF8StringEncoding
              error:nil];
     msg = @"正在恢复原有配置";
-    sub = @"请稍候";
+    sub = [s isEqual:@"restart"] ? @"即将重新开始" : @"请稍候";
     paint();
 }
 static void fail(NSString *s) {
@@ -302,10 +320,11 @@ static void label(NSString *s, CGFloat x, CGFloat y, CGFloat size, BOOL bold, NS
                                          xRadius:12
                                          yRadius:12] fill];
         if (paper || result) {
-            label(paper ? @"02    纸白微调" : @"04    结果对比", mid, top - 58, 21, YES, accent);
-            label(paper ? @"调整外屏，直到两边的白色一致" : @"切换外屏配置，内屏保持不变", mid,
-                  top - 91, 15, NO, dim);
-            label(detail, mid, bottom + 87, 15, NO, accent);
+            label(paper ? @"02    纸白微调" : @"04    结果对比", mid, top - (paper ? 37 : 58), 21,
+                  YES, accent);
+            label(paper ? @"先调内屏亮度，再调外屏白色" : @"切换外屏配置，内屏保持不变", mid,
+                  top - (paper ? 61 : 91), 15, NO, dim);
+            label(detail, mid, bottom + (paper ? 78 : 87), 15, NO, accent);
         } else {
             label(@"iPhone    /    实时取景", mid, top - 38, 16, YES, NSColor.whiteColor);
             NSRect live = NSMakeRect(l + 12, top - 251, 352, 198);
@@ -356,11 +375,13 @@ static void label(NSString *s, CGFloat x, CGFloat y, CGFloat size, BOOL bold, NS
 static void command(NSString *which) {
     if (demo)
         return;
-    NSDictionary *event =
-        @{@"cmd" : which,
-          @"seq" : @(++seq),
-          @"warm" : @(warm),
-          @"tint" : @(tint)};
+    NSDictionary *event = @{
+        @"cmd" : which,
+        @"seq" : @(++seq),
+        @"warm" : @(warm),
+        @"level" : @(level),
+        @"tint" : @(tint)
+    };
     NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
     [data writeToFile:[root stringByAppendingPathComponent:@"control.json"] atomically:YES];
 }
@@ -369,7 +390,10 @@ static void command(NSString *which) {
 static Actions *actions;
 @implementation Actions
 - (void)change:(id)sender {
-    detail = demo ? @"界面预览" : @"正在应用纸白调整…";
+    if (sender == brightness)
+        level = round(brightness.doubleValue * 1000) / 1000;
+    showLevel();
+    detail = demo ? @"界面预览" : @"正在应用调整…";
     [controls setNeedsDisplay:YES];
     paint();
     warmValue.stringValue = [NSString stringWithFormat:@"%+ld", (long)warm];
@@ -389,6 +413,25 @@ static Actions *actions;
         return;
     }
     [debounce invalidate];
+    if ([s isEqual:@"restart"]) {
+        if (!demo) {
+            signalAction(@"restart");
+            return;
+        }
+        warm = tint = 0;
+        level = baseline;
+        whitePage = NO;
+        mode = @"white";
+        msg = @"纸白微调    /    界面预览";
+        setupControls();
+        paint();
+        return;
+    }
+    if ([s isEqual:@"level/reset"]) {
+        level = baseline;
+        [self change:nil];
+        return;
+    }
     if ([s hasPrefix:@"warm/"] || [s hasPrefix:@"tint/"]) {
         NSInteger *value = [s hasPrefix:@"warm/"] ? &warm : &tint;
         NSString *op = [s lastPathComponent];
@@ -399,6 +442,7 @@ static Actions *actions;
     if ([s isEqual:@"reset"]) {
         warm = 0;
         tint = 0;
+        level = baseline;
         [self change:nil];
         return;
     }
@@ -498,13 +542,14 @@ static void addZoomControls(void) {
     zoomControls.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     [v addSubview:zoomControls];
     controls = zoomControls;
-    caption(@"色卡大小", 4, 8, 71);
-    button(@"−", @"smaller", 78, 1, 48);
-    zoomLabel = caption(@"", 126, 8, 72);
+    caption(@"色卡", 3, 8, 36);
+    button(@"−", @"smaller", 36, 1, 39);
+    zoomLabel = caption(@"", 75, 8, 52);
     zoomLabel.alignment = NSTextAlignmentCenter;
     zoomLabel.font = [NSFont monospacedDigitSystemFontOfSize:15 weight:NSFontWeightSemibold];
-    button(@"+", @"larger", 198, 1, 48);
-    button(@"原大", @"actual", 256, 1, 76);
+    button(@"+", @"larger", 127, 1, 39);
+    button(@"原大", @"actual", 169, 1, 60);
+    button(@"重新开始", @"restart", 239, 1, 93);
     controls = nil;
     setScale(scalePercent);
 }
@@ -518,17 +563,31 @@ static void setupControls(void) {
         actions = [Actions new];
     Scene *v = (Scene *)wins.lastObject.contentView;
     controls = [[NSView alloc]
-        initWithFrame:NSMakeRect(NSMaxX(v.board) + 46, NSMidY(v.board) - 111, 332, 222)];
+        initWithFrame:NSMakeRect(NSMaxX(v.board) + 46, NSMidY(v.board) - 111, 332, 246)];
     controls.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     [v addSubview:controls];
     if ([mode isEqual:@"white"]) {
-        warmValue = stepRow(@"warm", @"冷暖     − 偏冷    + 偏暖", 146);
-        tintValue = stepRow(@"tint", @"色调     − 偏绿    + 品红", 74);
+        caption(@"内屏亮度", 4, 216, 62);
+        levelLabel = caption(@"", 202, 216, 60);
+        levelLabel.alignment = NSTextAlignmentRight;
+        levelLabel.font = [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium];
+        brightness = [NSSlider sliderWithValue:level
+                                      minValue:MIN(.15, baseline)
+                                      maxValue:1.0
+                                        target:actions
+                                        action:@selector(change:)];
+        brightness.frame = NSMakeRect(68, 216, 136, 22);
+        brightness.continuous = YES;
+        [controls addSubview:brightness];
+        showLevel();
+        button(@"重置", @"level/reset", 265, 208, 67);
+        warmValue = stepRow(@"warm", @"冷暖     − 偏冷    + 偏暖", 135);
+        tintValue = stepRow(@"tint", @"色调     − 偏绿    + 品红", 65);
         warmValue.stringValue = [NSString stringWithFormat:@"%+ld", (long)warm];
         tintValue.stringValue = [NSString stringWithFormat:@"%+ld", (long)tint];
-        button(@"返回重测亮度", @"remeasure", 0, 18, 108);
-        button(@"全部重置", @"reset", 111, 18, 83);
-        button(@"确认并继续", @"confirm", 197, 18, 135);
+        button(@"返回重测亮度", @"remeasure", 0, 12, 114);
+        button(@"全部重置", @"reset", 115, 12, 88);
+        button(@"确认并继续", @"confirm", 204, 12, 128);
     } else {
         if (samePaper) {
             button(@"开始前 / 纸白", @"paper", 0, 158, 162);
@@ -586,6 +645,8 @@ static void update(NSString *line) {
           acceptedICC = [o[@"accepted"] boolValue];
       if (o[@"same_paper"])
           samePaper = [o[@"same_paper"] boolValue];
+      if (o[@"baseline"])
+          level = baseline = [o[@"baseline"] doubleValue];
       if (o[@"mode"]) {
           mode = o[@"mode"];
           setupControls();
@@ -833,6 +894,8 @@ int main(int argc, const char **argv) {
             initWithContentsOfFile:[root stringByAppendingPathComponent:@"compare.png"]];
         warm = [config[@"warm"] integerValue];
         tint = [config[@"tint"] integerValue];
+        if (config[@"scale"])
+            scalePercent = [config[@"scale"] integerValue];
         addZoomControls();
         [NSApp activateIgnoringOtherApps:YES];
         for (NSWindow *w in wins)
