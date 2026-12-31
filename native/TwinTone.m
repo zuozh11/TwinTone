@@ -23,6 +23,7 @@ static void setupControls(void);
 static void paint(void);
 static CGFloat progress = 0;
 static NSInteger scalePercent = 75;
+static BOOL acceptedICC = YES, samePaper = NO;
 static void setScale(NSInteger value);
 static NSView *zoomControls;
 static NSTextField *zoomLabel;
@@ -529,12 +530,17 @@ static void setupControls(void) {
         button(@"全部重置", @"reset", 111, 18, 83);
         button(@"确认并继续", @"confirm", 197, 18, 135);
     } else {
-        button(@"开始前", @"original", 0, 158, 102);
-        button(@"仅纸白", @"paper", 108, 158, 102);
-        button(@"校正后", @"after", 216, 158, 116);
+        if (samePaper) {
+            button(@"开始前 / 纸白", @"paper", 0, 158, 162);
+            button(acceptedICC ? @"校正后" : @"预览未采用的候选", @"after", 168, 158, 164);
+        } else {
+            button(@"开始前", @"original", 0, 158, 102);
+            button(@"仅纸白", @"paper", 108, 158, 102);
+            button(acceptedICC ? @"校正后" : @"候选预览", @"after", 216, 158, 116);
+        }
         button(@"切换对比图与纯白    空格", @"image", 0, 95, 332);
         button(@"恢复原设置", @"restore", 0, 22, 133);
-        button(@"保留最终配置", @"keep", 140, 22, 192);
+        button(acceptedICC ? @"保留最终配置" : @"保留亮度和纸白", @"keep", 140, 22, 192);
     }
 }
 
@@ -576,6 +582,10 @@ static void update(NSString *line) {
           stopCam();
           cameraImage = nil;
       }
+      if (o[@"accepted"])
+          acceptedICC = [o[@"accepted"] boolValue];
+      if (o[@"same_paper"])
+          samePaper = [o[@"same_paper"] boolValue];
       if (o[@"mode"]) {
           mode = o[@"mode"];
           setupControls();

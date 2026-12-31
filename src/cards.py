@@ -54,13 +54,13 @@ def generate():
 
 
 def comparison(before, after):
-    # Real sampled iPhone values, reconstructed in logical order without visual correction.
+    # Normalized diagnostic samples; show the candidate even when it was rejected.
     img = np.full((732, 1260, 3), 28, np.uint8)
     for i, (title, values) in enumerate(
         [
             ("MacBook / Reference", before[0]),
-            ("External / Before", before[1]),
-            ("External / After", after[1]),
+            ("External / Paper white", before[1]),
+            ("External / Candidate", after[1]),
         ]
     ):
         x = 24 + i * 410

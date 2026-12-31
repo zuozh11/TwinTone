@@ -44,7 +44,7 @@ def check():
 def frame():
     check()
     print("F", flush=True)
-    end = clock() + 16
+    end = clock() + 75
     fd = sys.stdin.fileno()
 
     def read(n):
@@ -488,15 +488,13 @@ def calibrate(rig, paper):
         before=orig, after=test, drift=drift, accepted=passed, final_check=err(final)
     )
     save()
-    return selected
+    return selected, new
 
 
-def review(rig, paper, selected):
+def review(rig, paper, selected, proposed):
     check()
     # Freeze brightness during ICC comparisons so A/B changes only the profile.
-    status_text = (
-        "新配置通过验证" if selected != paper else "保留纸白配置，新配置未稳定改善"
-    )
+    status_text = "新配置通过验证" if selected != paper else "候选未通过，最终保留纸白"
     summary = "独立色卡误差    %.2f  /  %.2f" % (
         report["before"]["loss"],
         report["after"]["loss"],
@@ -505,10 +503,11 @@ def review(rig, paper, selected):
         mode="result",
         title=status_text,
         hint=summary,
-        detail="校正后",
+        detail="最终配置 · 自动校正" if selected != paper else "最终配置 · 纸白",
         progress=1,
         got=3,
         accepted=selected != paper,
+        same_paper=rig.original == paper,
     )
     time.sleep(1.1)
     send(stop=True)
@@ -517,13 +516,15 @@ def review(rig, paper, selected):
         e = poll()
         cmd = e.get("cmd")
         if cmd in ("original", "paper", "after"):
-            p = {"original": rig.original, "paper": paper, "after": selected}[cmd]
+            p = {"original": rig.original, "paper": paper, "after": proposed}[cmd]
             rig.apply(p)
             send(
                 detail={
                     "original": "开始前的 ICC",
                     "paper": "仅纸白",
-                    "after": "最终配置",
+                    "after": "候选 · 未通过，仅供预览"
+                    if selected == paper
+                    else "最终配置 · 自动校正",
                 }[cmd]
             )
         if cmd == "keep":
@@ -570,8 +571,8 @@ def worker():
                 raise RuntimeError("Dual recording did not start")
         dirty = True
         paper = adjust(rig)
-        chosen = calibrate(rig, paper)
-        selected = review(rig, paper, chosen)
+        chosen, proposed = calibrate(rig, paper)
+        selected = review(rig, paper, chosen, proposed)
         Path("result.json").write_text(
             json.dumps(
                 dict(

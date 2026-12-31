@@ -233,3 +233,28 @@ class Fixture(unittest.TestCase):
             self.assertAlmostEqual(
                 rig.level[0], 1 / 1.19 if brighter == 0 else 1, delta=0.02
             )
+
+    def test_failed_candidate_is_preview_only(self):
+        shown = []
+        candidate = Path("rejected.icc")
+
+        class Preview:
+            original = self.src
+
+            def apply(self, path):
+                shown.append(path)
+
+        metrics = {"before": {"loss": 2.1}, "after": {"loss": 3.55}}
+        events = iter([dict(cmd="after"), dict(cmd="keep")])
+        with (
+            patch.multiple(
+                worker,
+                report=metrics,
+                send=lambda **kw: None,
+                poll=lambda: next(events),
+            ),
+            patch("time.sleep", lambda s: None),
+        ):
+            picked = worker.review(Preview(), self.src, self.src, candidate)
+        self.assertEqual(picked, self.src)
+        self.assertEqual(shown, [candidate, self.src])

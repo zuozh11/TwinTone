@@ -24,7 +24,7 @@ Drag the windows closer together. Adjust both targets in 5% steps using the minu
 1. Allow camera access. Hold the locked iPhone horizontally with both charts in view. A stand helps. TwinTone disables automatic brightness and adjusts only the MacBook panel, starting at 100% and stepping down for up to four pairs of white and gray measurements. Monitor brightness stays fixed. If the reference is still dimmer at maximum, the app reports the limit.
 2. Adjust the white fields by eye using the cool/warm and green/magenta controls. Use ±10 for large steps and ±1 for fine changes. 重置 resets one row and 全部重置 resets both. 返回重测亮度 repeats the brightness step without losing your offsets. Click 确认并继续 to proceed.
 3. Frame both targets again. TwinTone samples individual colors, fits a profile and checks it against an independent chart in two layouts. If the candidate fails, the visual white setting wins.
-4. Use 开始前, 仅纸白 and 校正后 to preview the original ICC, paper white and final choice at synchronized brightness. Space toggles white and the test print. Click 保留最终配置 to keep the validated result and fixed brightness. Esc or 恢复原设置 restores the starting settings.
+4. Use 开始前, 仅纸白 and 校正后 to preview the original ICC, paper white and final choice at synchronized brightness. If the candidate fails, the candidate preview is temporary and the app keeps the paper white profile when you save. Space toggles white and the test print. Click 保留最终配置 to keep the validated result and fixed brightness. Esc or 恢复原设置 restores the starting settings.
 
 ## Privacy and recovery
 
