@@ -1,4 +1,4 @@
-"""All charts are generated locally in sRGB. No external photo assets."""
+"""Generate the sRGB test charts locally. The comparison photo is separate."""
 
 import cv2 as cv
 import numpy as np
@@ -22,9 +22,8 @@ names = ["红", "绿", "蓝", "青", "品红", "黄", "肤色", "中灰"]
 
 def generate():
     for j in range(2):
-        board = chart(j)
         for i, c in enumerate(fields):
-            b = board.copy()
+            b = chart(j, i + 6)
             b[:, 224:976] = c[::-1]
             cv.imwrite(f"board{i + 6}-{j}.png", b)
     # Diagnostic print, including a continuous ramp and warm/cool swatches.
@@ -53,14 +52,15 @@ def generate():
     cv.imwrite("white.png", np.full_like(img, 255))
 
 
-def comparison(before, after):
+def comparison(before, gray, after):
     # Normalized diagnostic samples; show the candidate even when it was rejected.
-    img = np.full((732, 1260, 3), 28, np.uint8)
+    img = np.full((732, 1670, 3), 28, np.uint8)
     for i, (title, values) in enumerate(
         [
             ("MacBook / Reference", before[0]),
             ("External / Paper white", before[1]),
-            ("External / Candidate", after[1]),
+            ("External / Gray", gray[1]),
+            ("External / Color", after[1]),
         ]
     ):
         x = 24 + i * 410

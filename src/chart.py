@@ -2,7 +2,7 @@ import cv2 as cv
 import numpy as np
 
 cv.setNumThreads(3)
-D = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
+D = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_250)
 # Neutral ramp, local RGB probes, independent memory colours and two white/highlight checks
 colors = np.array(
     [
@@ -36,12 +36,16 @@ centers = np.array([(300 + 120 * (i % 6), 174 + 144 * (i // 6)) for i in range(2
 markers = np.array([(112, 112), (1088, 112), (112, 668), (1088, 668)])
 
 
-def chart(board):
+# Each field owns a group of eight IDs (two screens, four corners per screen).
+MARKERS_PER_FIELD = 8
+
+
+def chart(board, field=0):
     a = np.full((780, 1200, 3), 180, np.uint8)
     for i, (x, y) in enumerate(markers):
         a[y - 112 : y + 112, x - 112 : x + 112] = 246
         a[y - 84 : y + 84, x - 84 : x + 84] = cv.aruco.generateImageMarker(
-            D, board * 4 + i, 168
+            D, field * MARKERS_PER_FIELD + board * 4 + i, 168
         )[:, :, None]
     for (x, y), rgb in zip(
         centers if board == 0 else centers.reshape(4, 6, 2)[:, ::-1].reshape(-1, 2),

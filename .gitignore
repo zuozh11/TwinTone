@@ -17,3 +17,5 @@
 !/docs/*.svg
 
 !/tests/*.m
+!/assets/
+!/assets/Colored_Pencils.jpg

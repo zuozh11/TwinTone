@@ -80,9 +80,8 @@ order = np.array(
 
 def prep():
     for j in range(2):
-        board = chart(j)
         for i in range(6):
-            b = board.copy()
+            b = chart(j, i)
             b[:, 224:976] = 177
             if i < 2:
                 b[:, 224:976] = 255 if i == 0 else 172
@@ -106,7 +105,7 @@ def white_ref(w, m):
     # Use the visually matched white to remove the fixed camera offset; estimate spatial shading on gray.
     ratio = np.log(np.maximum(w[0], 1) / np.maximum(w[1], 1))
     v = np.median(ratio, axis=0)
-    v -= v.mean()
+    # The user confirmed both brightness and tint. Preserve the full ratio.
     light = np.log(m[0].mean(1) / m[1].mean(1))
     x, y = ((centers - centers.mean(0)) / 600).T
     X = np.c_[np.ones(len(x)), x, y, x * y, x * x]
@@ -123,17 +122,31 @@ def normalize(pair, factors, flip):
     return x
 
 
+def chroma(rgb):
+    return rgb / np.maximum(15, rgb.mean(axis=-1, keepdims=True)) * 128
+
+
+def color_error(pair, skin):
+    gap = np.abs(chroma(pair[1]) - chroma(pair[0]))
+    return float(gap.mean()), float(gap[skin].mean()) if np.any(skin) else 0.0
+
+
+def color_loss(color, skin):
+    return 1.45 * color + 0.35 * skin
+
+
+def neutral_loss(light, gray):
+    return 0.28 * light + 0.85 * gray
+
+
 def err(a):
     gray = a[:, :8]
     w = np.array([0.2126, 0.7152, 0.0722])
     luma = (gray[1] - gray[0]) @ w
-    a = a / np.maximum(15, a.mean(axis=2, keepdims=True)) * 128
-    delta = a[1] - a[0]
-    ne = np.mean(np.abs(delta[:8]))
-    clr = np.mean(np.abs(delta[8:]))
-    skin = np.mean(np.abs(delta[14:16]))
+    ne = np.mean(np.abs(chroma(gray[1]) - chroma(gray[0])))
+    clr, skin = color_error(a[:, 8:], np.isin(np.arange(a.shape[1] - 8), [6, 7]))
     lum = np.mean(abs(luma))
-    loss = 0.28 * lum + 0.85 * ne + 1.45 * clr + 0.35 * skin
+    loss = neutral_loss(lum, ne) + color_loss(clr, skin)
     return {
         k: round(float(v), 3)
         for k, v in zip(
@@ -142,8 +155,8 @@ def err(a):
     }
 
 
-def fit(pair, single=None, inputs=None):
-    # Neutral-preserving correction in linear RGB. Fit only unsaturated training colours.
+def fit_gray(pair):
+    # Only the neutral ramp contributes to the first stage.
     a, b = pair
 
     n = np.arange(256)
@@ -157,30 +170,91 @@ def fit(pair, single=None, inputs=None):
         off = np.convolve(np.pad(off, 11, "edge"), np.ones(23) / 23, mode="valid")
         off *= np.clip((255 - n) / 32, 0, 1) * np.clip(n / 24, 0, 1)
         curves.append(n + off)
+    return np.array(curves)
+
+
+def fit_color(pair, single=None, inputs=None):
+    """Fit a neutral-preserving matrix to measured chroma, after the ramp is active."""
     rgb = data[0, 8:] / 255
     samples = pair[:, 8:]
+    skin = np.isin(np.arange(len(rgb)), [6, 7])
     if single is not None:
         rgb = np.vstack([rgb, np.asarray(inputs) / 255])
         samples = np.concatenate([samples, single], axis=1)
-    # Approximate relative chromatic residuals in linear light after neutral-ramp effects.
-    u = samples[0] / samples[0].mean(1, keepdims=True)
-    v = samples[1] / samples[1].mean(1, keepdims=True)
-    delta = (u - v) * rgb.mean(1, keepdims=True)
+        skin = np.r_[skin, np.arange(len(inputs)) == 6]
     ok = (np.min(samples, axis=(0, 2)) > 12) & (np.max(samples, axis=(0, 2)) < 246)
     if ok.sum() < 10:
-        raise ValueError("clipped training chart")
-    x = rgb**2.2
-    x -= x.mean(1, keepdims=True)
-    target = 2.2 * rgb**1.2 * np.clip(delta, -0.08, 0.08)
-    T = np.linalg.solve(x[ok].T @ x[ok] + 0.14 * np.eye(3), x[ok].T @ target[ok]).T
-    T -= T.mean(1, keepdims=True)
-    T *= min(0.57, 0.044 / max(np.max(abs(T)), 0.001))
-    if not np.allclose(T.sum(1), 0):
+        return np.zeros((3, 3))
+    rgb = rgb[ok]
+    target, measured = samples[:, ok]
+    skin = skin[ok]
+    linear = rgb**2.2
+
+    def objective(t):
+        # Local response approximation only. Actual panel response is measured
+        # with both layouts before adjusting the gain or ranking profiles.
+        drive = linear @ (np.eye(3) + t).T
+        if drive.min() <= 0 or drive.max() > 1 or np.max(np.abs(t)) > 0.035:
+            return np.inf
+        prediction = measured * (drive ** (1 / 2.2) / rgb)
+        return color_loss(
+            *color_error(np.stack([target, prediction]), skin)
+        ) + 12 * np.sum(t * t)
+
+    # Each direction transfers equal amounts within a row. T @ [1,1,1] = 0.
+    directions = []
+    for row in range(3):
+        for x, y in ((0, 1), (1, 2), (2, 0)):
+            d = np.zeros((3, 3))
+            d[row, x], d[row, y] = 1.0, -1.0
+            directions.extend([d, -d])
+    matrix = np.zeros((3, 3))
+    best = objective(matrix)
+    for step in (0.016, 0.008, 0.004, 0.002, 0.001):
+        for _ in range(12):
+            base = matrix
+            for direction in directions:
+                trial = base + step * direction
+                value = objective(trial)
+                if value < best - 1e-9:
+                    matrix, best = trial, value
+            if matrix is base:
+                break
+    return matrix
+
+
+def feedback(base, probe):
+    """Use measured change on training patches only. Gain zero is the parent ICC."""
+    changes = []
+    for before, after in zip(base, probe, strict=True):
+        # Remove exposure changes shared with the internal display. Project
+        # in the camera's measurement space, with the reference held fixed.
+        ref_gain = np.maximum(before[0], 1) / np.maximum(after[0], 1)
+        changes.append(after[1] * ref_gain - before[1])
+    scores = []
+    for gain in np.arange(0.0, 1.26, 0.125):
+        projections = []
+        for before, delta in zip(base, changes, strict=True):
+            projected = before.copy()
+            projected[1] = np.clip(before[1] + gain * delta, 0, 255)
+            projections.append(projected)
+        metrics = err(np.mean(projections, axis=0))
+        scores.append({"gain": float(gain), **metrics})
+    best = min(scores, key=lambda x: x["loss"])
+    return best["gain"], scores
+
+
+def gray_profile(src, curves, name):
+    if not (
+        np.diff(curves).min() > 0.55 and np.allclose(curves[:, [0, 255]], [0, 255])
+    ):
+        raise ValueError("Invalid tonal curve")
+    return profile(src, [1] * 3, name, curves=curves)
+
+
+def color_profile(src, T, name):
+    if not np.allclose(T.sum(1), 0) or np.max(np.abs(T)) > 0.044:
         raise ValueError("Unstable neutral axis")
-    return np.array(curves), T
-
-
-def candidate(src, curves, T, name):
     m = np.column_stack(
         [
             np.array(struct.unpack_from(">iii", tags(src.read_bytes())[k + b"XYZ"], 8))
@@ -191,11 +265,8 @@ def candidate(src, curves, T, name):
     matrix = m @ np.linalg.inv(np.eye(3) + T)
     if not (np.allclose(matrix.sum(1), m.sum(1)) and np.linalg.det(matrix) > 0.08):
         raise ValueError("Invalid primaries")
-    if not (
-        np.diff(curves).min() > 0.55 and np.allclose(curves[:, [0, 255]], [0, 255])
-    ):
-        raise ValueError("Invalid tonal curve")
-    return profile(src, [1] * 3, name, curves, matrix)
+    # The source already contains the first-stage vcgt. Never apply it twice.
+    return profile(src, [1] * 3, name, matrix=matrix)
 
 
 if __name__ == "__main__":

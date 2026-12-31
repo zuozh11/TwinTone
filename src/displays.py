@@ -74,7 +74,7 @@ class Panel:
     def setlevel(self, value):
         if not 0 <= value <= 1:
             raise ValueError(value)
-        if abs(self.level() - value) > 0.001:
+        if abs(self.level() - value) > 0.00005:
             self._call("SetBrightness", ct.c_float(value))
             time.sleep(0.42)
         actual = self.level()

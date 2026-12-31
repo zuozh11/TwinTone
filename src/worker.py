@@ -7,15 +7,34 @@ import struct
 import sys
 import time
 import traceback
+from collections import deque
 from pathlib import Path
 
 import numpy as np
 
+from brightness import (
+    MAX_SPREAD,
+    TOLERANCE,
+    field_gap,
+    frame_pose,
+    next_level,
+)
 from cards import comparison, fields, names
-from displays import Rig, active
-from engine import candidate, err, fit, normalize, order, white_ref
+from displays import STATE, Rig, active, snapshot
+from engine import (
+    color_profile,
+    err,
+    feedback,
+    fit_color,
+    fit_gray,
+    gray_profile,
+    neutral_loss,
+    normalize,
+    white_ref,
+)
 from icc import paper_white
-from measure import detect
+from measure import WINDOW, detect
+from sampling import BUDGET, evaluate, guide, inside
 
 clock = time.monotonic
 action = Path("action")
@@ -41,35 +60,61 @@ def check():
         raise Cancel()
 
 
-def frame():
-    check()
-    print("F", flush=True)
-    end = clock() + 75
-    fd = sys.stdin.fileno()
+class FramePipe:
+    """Keep packet boundaries if the camera stalls halfway through a frame."""
 
-    def read(n):
-        parts = []
-        while n:
+    def __init__(self):
+        self.pending = False
+        self.last_pixels = None
+        self.buffer = bytearray()
+        self.size = 12
+
+    def receive(self, deadline):
+        fd = sys.stdin.fileno()
+        discard = self.pending
+        while clock() < deadline:
             check()
-            if clock() > end:
-                raise RuntimeError("camera timeout")
-            if not select.select([fd], [], [], 0.2)[0]:
+            if not self.pending:
+                print("F", flush=True)
+                self.pending = True
+            left = deadline - clock()
+            if left <= 0 or not select.select([fd], [], [], min(0.1, left))[0]:
                 continue
-            buf = os.read(fd, n)
-            if not buf:
+            data = os.read(fd, self.size - len(self.buffer))
+            if not data:
                 raise Cancel()
-            parts.append(buf)
-            n -= len(buf)
-        return b"".join(parts)
+            self.buffer.extend(data)
+            if len(self.buffer) < self.size:
+                continue
+            w, h, stride = struct.unpack_from("=III", self.buffer)
+            if not 1 <= w * h <= 13000000 or not w * 4 <= stride <= 50000:
+                raise ValueError("frame")
+            if self.size == 12:
+                self.size += h * stride
+                continue
+            packet = self.buffer
+            self.buffer = bytearray()
+            self.size = 12
+            self.pending = False
+            if discard:
+                discard = False
+                continue
+            im = (
+                np.frombuffer(packet, np.uint8, offset=12)
+                .reshape(h, stride)[:, : w * 4]
+                .reshape(h, w, 4)
+            )
+            # Continuity Camera sometimes sends the same buffer repeatedly.
+            # Ignore byte-identical previews, including frozen frames with valid markers.
+            sample = im[::16, ::16, :3].tobytes()
+            if sample == self.last_pixels:
+                continue
+            self.last_pixels = sample
+            return im
+        return None
 
-    w, h, stride = struct.unpack("=III", read(12))
-    if not 1 <= w * h <= 13000000 or not w * 4 <= stride <= 50000:
-        raise ValueError("frame")
-    return (
-        np.frombuffer(read(h * stride), np.uint8)
-        .reshape(h, stride)[:, : w * 4]
-        .reshape(h, w, 4)
-    )
+
+frame = FramePipe().receive
 
 
 def save():
@@ -92,118 +137,232 @@ def status(text, phase, detail, pr, index=None, inview=3, **kw):
     )
 
 
-def read(label, index, pr, stage, detail, first=False):
+CAMERA_WAIT = 0.8
+
+
+def wait_for_camera(label, index, stage, pr, reason, remaining):
+    """Stay inside the current read call, keeping the active ICC."""
+    started = clock()
+    log("camera paused", label, index, reason)
+    send(
+        title="测量已暂停",
+        phase="等待画面恢复",
+        detail=label,
+        hint="进度已保留，重新对准后自动继续",
+        progress=pr,
+        got=0,
+        guide=guide(None, None),
+        paused=True,
+        stalled=reason == "stream",
+    )
+    last_update = started
+    aligned_since = None
+    while True:
+        check()
+        im = frame(clock() + CAMERA_WAIT)
+        now = clock()
+        flags = 0
+        pose = None
+        if im is not None:
+            flags, _, _, corners = detect(im, True, geometry=True, expected=index)
+            if flags == 3:
+                pose = frame_pose(corners, im.shape)
+        if inside(pose):
+            if aligned_since is None:
+                aligned_since = now
+            # Let auto exposure settle after a notification or reconnect.
+            if now - aligned_since >= 0.45:
+                break
+        else:
+            aligned_since = None
+        if now - last_update >= 0.12:
+            send(guide=guide(pose, None), paused=True, stalled=im is None)
+            last_update = now
+        if im is not None:
+            time.sleep(0.05)
+    duration = clock() - started
+    log("camera resumed", label, index, round(duration, 2))
+    report.setdefault("camera_pauses", []).append(
+        {"board": index, "name": label, "reason": reason, "seconds": round(duration, 3)}
+    )
+    send(
+        title=label,
+        phase=stage,
+        detail="画面已恢复，继续当前色卡",
+        hint="请将圆点保持在圈内",
+        progress=pr,
+        got=3,
+        guide=guide(pose, remaining),
+        paused=False,
+    )
+
+
+def read(label, index, pr, stage, detail, first=False, until=None, repeat=False):
     check()
-    status(label, stage, detail, pr, index, 0 if first else 3)
-    if not first:
-        time.sleep(0.56)
-    t = clock()
-    seq = []
-    locs = []
-    last = 0
-    lost = 0
-    clips = []
-    while clock() - t < (1800 if first else 75):
-        im = frame()
-        flags, v, loc = detect(im, True)
-        if clock() - last > 1.5:
-            last = clock()
-            log("seen", index, flags, len(seq))
+    brightness = stage.startswith("01")
+    align_only = first and brightness
+    start = clock()
+    # Exposure and signal noise count against the budget. Camera outages do not.
+    deadline = None if first else (until if until is not None else start + BUDGET)
+    ready = start + (0 if first or repeat else 1.2 if brightness else 0.8)
+    status(
+        label,
+        stage,
+        detail,
+        pr,
+        index,
+        0,
+        guide=guide(None, None if first else max(0.0, deadline - start)),
+    )
+    samples = deque(maxlen=WINDOW)
+    best = None
+    last_update = last_log = float("-inf")
+    was_inside = False
+    last_pair = start
+    paused_seconds = 0.0
+    while True:
+        check()
+        end = deadline if deadline is not None else start + 1800
+        # Leave time to finalize the report before the displayed limit.
+        expired = clock() >= end - 0.06
+        if expired and best is not None:
+            break
+        if samples and not expired:
+            time.sleep(min(0.05, max(0, end - 0.06 - clock())))
+        request_at = clock()
+        request_end = min(end - 0.04, request_at + CAMERA_WAIT)
+        im = None if expired else frame(request_end)
+        now = clock()
+        interruption = None
+        if im is None:
+            if expired or request_end - request_at < CAMERA_WAIT - 0.001:
+                if best is not None:
+                    break
+                interruption = "alignment"
+            else:
+                interruption = "stream"
+        else:
+            flags, v, _, corners = detect(im, True, geometry=True, expected=index)
+            pose = frame_pose(corners, im.shape) if flags == 3 else None
+            aligned = inside(pose)
+            if flags == 3:
+                last_pair = now
+            elif now - last_pair > CAMERA_WAIT and deadline is not None:
+                interruption = "markers"
+        if interruption:
+            # Keep completed cards. Never mix frames across the interruption.
+            lost_at = (
+                request_at
+                if interruption == "stream"
+                else last_pair
+                if interruption == "markers"
+                else now
+            )
+            left = None if deadline is None else max(0.0, deadline - lost_at)
+            if left is not None and left < 0.45 and best is None:
+                left = BUDGET
+            wait_for_camera(label, index, stage, pr, interruption, left)
+            resumed = clock()
+            pause = resumed - lost_at
+            paused_seconds += pause
+            start += pause
+            if deadline is not None:
+                deadline = resumed + left
+                if start > resumed or deadline - start > BUDGET + 0.001:
+                    start = resumed
+            ready = resumed
+            last_pair = resumed
+            samples.clear()
+            last_log = last_update = float("-inf")
+            continue
+        if aligned and deadline is None:
+            deadline = now + BUDGET
+            ready = now if align_only else max(start + 0.8, now)
+            start = now
+        if now - last_update >= 0.1 or aligned != was_inside:
+            send(
+                guide=guide(
+                    pose, None if deadline is None else max(0.0, deadline - now)
+                )
+            )
+            last_update = now
+            was_inside = aligned
+        if aligned and align_only:
+            # The original white is diagnostic only. Start measuring at once.
+            return v[:, :24]
+        if aligned and now >= ready and np.isfinite(v).all():
+            if samples and now - samples[-1][0] > 0.5:
+                samples.clear()
+            samples.append((now, v, pose))
+            if len(samples) >= 3 and (
+                len(samples) == WINDOW or best is None or best.data["frames"] < WINDOW
+            ):
+                candidate = evaluate(samples, brightness, index, start)
+                full = len(samples) == WINDOW
+                if full and not candidate.reason:
+                    best = candidate
+                    break
+                if (
+                    best is None
+                    or len(samples) > best.data["frames"]
+                    or (
+                        len(samples) == best.data["frames"]
+                        and candidate.quality <= best.quality
+                    )
+                ):
+                    best = candidate
+        if now - last_log >= 1.0:
+            last_log = now
+            log(
+                "seen",
+                index,
+                flags,
+                len(samples),
+                "inside" if aligned else "align",
+                best.reason if best else "",
+                best.data["diagnostic"] if best else "",
+            )
             status(
                 label
+                if aligned
+                else "让圆点进入圆圈"
                 if flags == 3
-                else [
-                    "请将两张色卡同时放入取景框",
-                    "请完整拍到外屏四角",
-                    "请完整拍到内屏四角",
-                ][flags],
+                else "两张色卡都要入镜",
                 stage,
                 detail,
                 pr,
                 None,
                 flags,
             )
-        if flags != 3:
-            lost += 1
-            if lost > 4:
-                seq = []
-                locs = []
-                clips = []
-            continue
-        lost = 0
-        if index in (0, 1) and stage.startswith("01"):
-            center = loc.mean(0) / np.array([im.shape[1], im.shape[0]])
-            if abs(center[0] - 0.5) > 0.12 or abs(center[1] - 0.5) > 0.26:
-                if not seq and clock() - last < 0.05:
-                    status(
-                        "请将两张卡的中点对准画面中心",
-                        stage,
-                        detail,
-                        pr,
-                        None,
-                        flags,
-                    )
-                seq.clear()
-                locs.clear()
-                clips.clear()
-                time.sleep(0.05)
-                continue
-        if locs and np.max(abs(loc - locs[-1])) > 80:
-            seq = []
-            locs = []
-            clips = []
-        if index == 0 and np.min(np.median(v[:, :24], axis=(1, 2))) < 155:
-            continue
-        if 2 <= index <= 5:
-            z = v[:, :24].mean(-1)
-            if index % 2:
-                z = z[:, ::-1]
-            z = z[:, np.argsort(order)]
-            if np.min(z[:, 7] - z[:, 0]) < 64:
-                continue
-        seq.append(v[:, :24])
-        locs.append(loc)
-        clips.append(v[:, 24:])
-        N = 15 if index in (0, 1) else 10
-        if len(seq) >= N:
-            recent = np.array(seq[-N:])
-            rgb = np.median(recent, axis=0)
-            if np.std((recent[:, 1] - recent[:, 0]).mean(1), axis=0).max() > 3.2:
-                continue
-            if np.max(np.ptp(locs[-N:], axis=0)) > 75:
-                continue
-            clip = np.mean(clips[-N:])
-            if clip > (0.035 if index in (0, 1) else 0.07):
-                continue
-            log("accepted", label, index, round(clip, 3))
-            report["tests"].append(
-                {
-                    "name": label,
-                    "board": index,
-                    "rgb": rgb.round(2).tolist(),
-                    "clip": float(clip),
-                    "time": time.time(),
-                }
-            )
-            save()
-            return rgb
-        time.sleep(0.026)
-    raise TimeoutError(label)
-
-
-def field_gap(field):
-    """Positive means the reference (MacBook) appears brighter."""
-    gray = field @ np.array([0.2126, 0.7152, 0.0722])
-    q = np.log(np.maximum(gray[0], 10) / np.maximum(gray[1], 10)).reshape(4, 6)
-    # Patches are mirrored. Prefer the middle while retaining spatial diagnostics.
-    center = np.median(q[1:3, 1:5])
-    return float(0.65 * center + 0.35 * np.median(q)), float(
-        np.percentile(q, 85) - np.percentile(q, 15)
+    check()
+    if best is None:
+        raise TimeoutError("没有拍到可用的双屏色卡：" + label)
+    fallback = bool(best.reason or best.data["frames"] < WINDOW)
+    log(
+        "accepted",
+        label,
+        index,
+        best.data["frames"],
+        "best" if fallback else "stable",
+        round(clock() - start, 3),
     )
+    report["tests"].append(
+        dict(
+            best.data,
+            name=label,
+            time=time.time(),
+            fallback=fallback,
+            reason=best.reason or ("short_window" if fallback else ""),
+            elapsed=round(clock() - start, 3),
+            paused_seconds=round(paused_seconds, 3),
+        )
+    )
+    save()
+    return best.rgb
 
 
 def bars(rig):
-    return [f"内屏背光   {rig.level[0]:.1%}", "外屏固定"]
+    return [f"内屏背光   {rig.level[0]:.2%}", "外屏固定", rig.level[0]]
 
 
 def sync(rig):
@@ -211,6 +370,7 @@ def sync(rig):
     # always go down from 100%. Never try to drive an external backlight.
     rig.setauto(False)
     rig.apply(rig.original)
+    cutoff = clock() + BUDGET
     rig.setlevel(0, 1.0)
     send(
         bars=bars(rig),
@@ -220,89 +380,110 @@ def sync(rig):
         got=0,
         title="请把两张卡片同时放入画面",
         phase="01    同步亮度",
-        detail="外屏固定    ·    内屏从 100% 开始",
+        detail="外屏固定    ·    仅匹配白场",
         hint=hint,
     )
+    first_test = len(report.get("tests", []))
     history = []
+    warning = None
 
-    def observe(label):
+    def observe(label, repeat=False):
+        nonlocal cutoff
         check()
         send(bars=bars(rig))
-        stage = "01    同步亮度"
-        pr = min(0.19, 0.035 + 0.015 * len(history))
-        white, sw = field_gap(
+        white, spread = field_gap(
             read(
-                label + "    ·    白场",
+                label,
                 0,
-                pr,
-                stage,
-                "外屏固定    /    最多四组",
-                not history,
+                min(0.18, 0.035 + 0.035 * len(history)),
+                "01    同步亮度",
+                "保持白场不变，外屏固定",
+                False,
+                cutoff,
+                repeat,
             )
         )
-        gray, sg = field_gap(
-            read(label + "    ·    中灰", 1, pr + 0.006, stage, "取中心与全场中位数")
-        )
-        item = {
-            "level": rig.level[0],
-            "white": white,
-            "gray": gray,
-            "spread": max(sw, sg),
-            "gap": 0.45 * white + 0.55 * gray,
-        }
-        history.append(item)
+        if report.get("tests"):
+            cutoff += report["tests"][-1].get("paused_seconds", 0.0)
+        item = {"level": rig.level[0], "white": white, "spread": spread}
         log("brightness", item)
         return item
 
-    # Each adjustment doubles as a check. Never collect a second final block.
-    measured = observe("起始测量")
-    slope = 1.25
-    while len(history) < 4:
-        check()
-        x = rig.level[0]
-        gap = measured["gap"]
-        uncertainty = 0.18 * measured["spread"]
-        if abs(gap) < max(0.018, uncertainty * 1.5) or gap < 0 or x <= 0.16:
-            if len(history) == 1 or measured["spread"] > 0.065:
-                verify = observe("确认亮度")
-                measured = dict(
-                    verify,
-                    gap=0.5 * (gap + verify["gap"]),
-                    spread=max(
-                        measured["spread"],
-                        verify["spread"],
-                        abs(gap - verify["gap"]) * 3,
-                    ),
-                )
+    for step in range(4):
+        measured = observe("测量内屏满亮度" if not step else f"内屏微调 {step}")
+        history.append(measured)
+        if step and measured["white"] > history[-2]["white"] + 0.01:
+            warning = "亮度变化异常，建议重测"
             break
-        target = max(0.15, x - min(0.16, 0.87 * gap / slope))
-        if x - target < 0.004:
+        if measured["spread"] > MAX_SPREAD:
             break
-        rig.setlevel(0, target)
-        measured = observe(f"内屏微调 {len(history)}")
-        if x - rig.level[0] > 0.002:
-            slope = float(
-                np.clip((gap - measured["gap"]) / (x - rig.level[0]), 0.55, 3.4)
+        if measured["white"] <= 2 * TOLERANCE:
+            # Require independent evidence at the same level before the final
+            # reduction. Keep one control point per distinct backlight value.
+            if cutoff - clock() < 1.0:
+                break
+            try:
+                verify = observe("保持亮度不变，复核白场", True)
+            except TimeoutError:
+                # The first reading is valid. Don't restart the clock just to confirm it.
+                break
+            first_gap = measured["white"]
+            measured.update(
+                first_white=first_gap,
+                confirm_white=verify["white"],
+                white=(first_gap + verify["white"]) / 2,
+                spread=max(measured["spread"], verify["spread"]),
             )
-        if measured["gap"] > gap + 0.01:
-            if len(history) < 4:
-                measured = observe("确认亮度")
+            if abs(first_gap - verify["white"]) > TOLERANCE / 2:
+                warning = "白场不稳定，请重新取景"
+                break
+            if min(first_gap, verify["white"]) <= TOLERANCE:
+                break
+        if step == 3:
             break
-    final = measured["gap"]
-    noise = 0.18 * measured["spread"]
-    state = (
-        "内屏已到亮度上限"
-        if final < -0.018 and rig.level[0] > 0.999
-        else (
-            "已同步" if abs(final) < 0.022 and noise < 0.018 else "仍有差异，可重新测量"
+        target = next_level(history)
+        if target is None:
+            break
+        cutoff = clock() + BUDGET
+        rig.setlevel(0, target)
+    final = measured["white"]
+    # Changing gray changes the phone's processing. Only check it after the
+    # backlight is fixed; never feed this second scene back to the controller.
+    gray, gray_spread = field_gap(
+        read(
+            "复核中灰",
+            1,
+            0.19,
+            "01    同步亮度",
+            "只作检查，不再改变亮度",
+            False,
         )
     )
+    if warning:
+        state = warning
+    elif measured["spread"] > MAX_SPREAD:
+        state = "画面亮度不均，建议摆正手机重测"
+    elif final < -TOLERANCE and rig.level[0] > 0.999:
+        state = "内屏已到亮度上限"
+    elif abs(final) > TOLERANCE:
+        state = "白场仍有差异，请目视微调"
+    elif abs(gray - final) > 0.03 or abs(gray) > 0.035 or gray_spread > MAX_SPREAD:
+        state = "白场接近，中灰有差异"
+    else:
+        state = "白场已匹配"
+    used_best = any(t.get("fallback") for t in report.get("tests", [])[first_test:])
+    if used_best and not warning:
+        state = "已采用较稳样本，可目视微调"
     record = {
+        "fallback": used_best,
         "selected": rig.level[0],
         "samples": history,
         "gap": final,
-        "spread": noise,
+        "spread": measured["spread"],
+        "gray_check": gray,
+        "gray_spread": gray_spread,
         "state": state,
+        "method": "settled_white",
     }
     report.setdefault("brightness_runs", []).append(record)
     report["brightness"] = record
@@ -358,10 +539,11 @@ def adjust(rig):
         measured = requested = rig.level[0]
         send(
             baseline=measured,
+            guide=False,
             mode="white",
             detail=state,
-            title="微调外屏，直到两边的纸白一致",
-            hint="可返回重测亮度，纸白数值会保留",
+            title="先调内屏亮度，再调外屏白色",
+            hint="点数字直接输入，回车应用，Tab 换项",
             bars=bars(rig),
             progress=0.21,
             got=3,
@@ -415,114 +597,193 @@ def adjust(rig):
             raise TimeoutError("Paper white timeout")
 
 
-def accept(a, a2, b, b2):
-    orig = err((a + a2) / 2)
-    test = err((b + b2) / 2)
-    passed = (
-        test["loss"] < orig["loss"] * 0.96
-        and test["color"] < orig["color"]
-        and test["skin"] < orig["skin"] + 0.85
-        and test["gray"] < orig["gray"] + 0.4
-        and all(err(z)["loss"] <= err(y)["loss"] * 1.025 for y, z in [(a, b), (a2, b2)])
-    )
-    return orig, test, passed
+PROFILE_NAMES = {
+    "original": "原颜色",
+    "paper": "仅纸白",
+    "gray": "灰阶",
+    "after": "自动校色",
+}
 
 
 def calibrate(rig, paper):
-    read("确认双屏都已入镜", 0, 0, "03    单色测量", "对准两张卡片，自动开始", True)
-    w = read("锁定刚刚确认的纸白", 0, 0.24, "03    单色测量", "保持白色基准")
-    m = read("估计镜头与位置带来的明暗差", 1, 0.27, "03    单色测量", "左右对称采样")
-    fac = white_ref(w, m)
+    first_test = len(report["tests"])
+    suffix = folder.name[-6:]
+    stage1 = "03    纸白与灰阶"
+    stage2 = "03    彩色校正"
+    validation = "03    独立验证"
+
+    def activate(path):
+        check()
+        rig.apply(path)
+        if active(rig.b) != path:
+            raise RuntimeError("Unexpected display profile")
+
+    def chart(i, label, pr, phase):
+        return read(label, i, pr, phase, "同一色卡交换位置，抵消取景差异")
+
+    def training(name, pr, phase):
+        return [
+            chart(
+                i,
+                name + (" · 正向" if i == 2 else " · 反向"),
+                pr + 0.024 * (i - 2),
+                phase,
+            )
+            for i in (2, 3)
+        ]
+
+    def normalized(charts, factors):
+        return [normalize(z, factors, i) for i, z in enumerate(charts)]
+
+    def gray_loss(charts):
+        score = err(np.mean(normalized(charts, anchor), axis=0))
+        return neutral_loss(score["light"], score["gray"])
+
+    def white_signature(white):
+        return np.median(
+            np.log(np.maximum(white[0], 1) / np.maximum(white[1], 1)), axis=0
+        )
+
+    # All scores use the same reference. Never normalize a validation result
+    # to its own white, or a changed white point would look perfect.
+    activate(paper)
+    w = read("记录你确认的纸白", 0, 0.23, stage1, "保留手调亮度和纸白", True)
+    m = read("测量中灰", 1, 0.255, stage1, "估计画面不同位置的明暗差")
+    anchor = white_ref(w, m)
+    initial = training("测量八级灰阶", 0.28, stage1)
+    curves = fit_gray(np.mean(normalized(initial, anchor), axis=0))
+    gray = rig.install(gray_profile(paper, curves, "TwinTone Gray " + suffix))
+    Path("gray.icc").write_bytes(gray.read_bytes())
+    activate(gray)
+    w1 = read("灰阶已应用，复测纸白", 0, 0.33, stage1, "比较相机读数和你确认的白色")
+    m1 = read("重新测量中灰", 1, 0.355, stage1, "更新取景位置补偿")
+    neutral = training("复核灰阶", 0.38, stage1)
+    drift = float(np.max(abs(white_signature(w1) - white_signature(w))))
+    gray_ok = drift <= 0.024 and gray_loss(neutral) < gray_loss(initial)
+    base = gray if gray_ok else paper
+    # If the gray correction was not helpful, measure colors on the confirmed
+    # paper profile instead. The gray version remains available for comparison.
+    activate(base)
+    factors = white_ref(w1, m1) if gray_ok else anchor
+    training_base = normalized(neutral if gray_ok else initial, factors)
+    report["calibration"] = {
+        "base": "gray" if gray_ok else "paper",
+        "paper_ratio": np.exp(white_signature(w)).tolist(),
+        "gray_ratio": np.exp(white_signature(w1)).tolist(),
+        "gray_drift": drift,
+        "neutral_loss": [gray_loss(initial), gray_loss(neutral)],
+    }
+    save()
     uniform = []
     for j, name in enumerate(names):
         v = read(
             f"单色测量    {j + 1} / {len(fields)}    {name}",
             j + 6,
-            0.30 + j * 0.033,
-            "03    单色测量",
-            "提取中心区域，剔除极端读数",
+            0.43 + j * 0.023,
+            stage2,
+            "以实测灰阶为基准" if gray_ok else "保留纸白，校正彩色",
         )
-        v[1] *= fac
+        v[1] *= factors
         uniform.append(np.median(v, axis=1))
-
-    def pair(i, title, pr, stage, description):
-        return normalize(read(title, i, pr, stage, description), fac, i % 2)
-
-    train1 = pair(2, "拟合灰阶和彩色响应", 0.57, "03    构建配置", "训练色卡")
-    train2 = pair(
-        3, "交换色块位置，重复测量", 0.61, "03    构建配置", "抵消部分取景差异"
-    )
-    c, T = fit((train1 + train2) * 0.5, np.stack(uniform, axis=1), fields)
     check()
-    rig.guard()
-    if active(rig.b) != paper:
+    if active(rig.b) != base:
         raise RuntimeError("The profile changed during measurement")
-    new = rig.install(candidate(paper, c, T, "TwinTone Match " + folder.name[-6:]))
-
-    def trial(p, i, pr):
-        check()
-        name = "纸白配置" if p == paper else "新配置"
-        status("切换至" + name, "03    交叉验证", "这组颜色没有参与拟合", pr)
-        rig.apply(p)
-        z = pair(
-            i, name + "    ·    独立色卡验证", pr, "03    交叉验证", "保持手机稳定"
+    T = fit_color(np.mean(training_base, axis=0), np.stack(uniform, axis=1), fields)
+    probe = rig.install(color_profile(base, T, "TwinTone Match " + suffix))
+    activate(probe)
+    measured = normalized(training("复测彩色调整方向", 0.62, stage2), factors)
+    gain, losses = feedback(training_base, measured)
+    # Gain zero is already available as the parent in the comparison.
+    # If it wins, test only the weakest nonzero alternative against it.
+    applied_gain = gain if gain else 0.125
+    if applied_gain == 1.0 or not np.any(T):
+        new = probe
+    else:
+        new = rig.install(
+            color_profile(base, T * applied_gain, "TwinTone Color " + suffix)
         )
-        if active(rig.b) != p:
-            raise RuntimeError("Unexpected profile change")
-        report["tests"][-1]["metric"] = err(z)
-        save()
-        return z
-
-    a = trial(paper, 4, 0.66)
-    b = trial(new, 4, 0.71)
-    b2 = trial(new, 5, 0.76)
-    a2 = trial(paper, 5, 0.81)
-    orig, test, passed = accept(a, a2, b, b2)
-    check()
-    rig.apply(new if passed else paper)
-    endw = read(
-        "复核白色是否稳定", 0, 0.86, "03    白场复核", "检查开始和结束时的白色差异"
-    )
-
-    def wr(x):
-        ratio = np.median(np.log(np.maximum(x[1], 1) / np.maximum(x[0], 1)), axis=0)
-        return ratio - ratio.mean()
-
-    drift = float(np.max(abs(wr(endw) - wr(w))))
-    if drift > 0.024:
-        passed = False
-    check()
-    rig.apply(new if passed else paper)
-    final = pair(4, "确认最终配置", 0.92, "03    最终复测", "确认独立色卡表现")
-    if passed and err(final)["loss"] >= err(a)["loss"] * 1.05:
-        passed = False
-    selected = new if passed else paper
-    rig.apply(selected)
-    comparison((a + a2) / 2, (b + b2) / 2)
-    report.update(
-        before=orig, after=test, drift=drift, accepted=passed, final_check=err(final)
+        activate(new)
+        rig.discard(probe)
+    Path("automatic.icc").write_bytes(new.read_bytes())
+    report["calibration"].update(
+        matrix=T.tolist(),
+        feedback=losses,
+        best_gain=gain,
+        applied_gain=applied_gain if np.any(T) else 0.0,
     )
     save()
-    return selected, new
 
+    endw = read("复核自动校色的白色", 0, 0.675, validation, "与最初确认的纸白比较")
+    white_drift = float(np.max(abs(white_signature(endw) - white_signature(w))))
+    profiles = {"paper": paper, "gray": gray, "after": new}
+    labels = PROFILE_NAMES.copy()
+    if paper != rig.original:
+        profiles = {"original": rig.original, **profiles}
+    else:
+        labels["paper"] = "原颜色"
 
-def review(rig, paper, selected, proposed):
-    check()
-    # Freeze brightness during ICC comparisons so A/B changes only the profile.
-    status_text = "新配置通过验证" if selected != paper else "候选未通过，最终保留纸白"
-    summary = "独立色卡误差    {:.2f}  /  {:.2f}".format(
-        report["before"]["loss"],
-        report["after"]["loss"],
+    # Forward and reverse layouts have opposite profile order. Nothing
+    # observed here feeds the fitted curves, matrix or feedback gain.
+    trials = {key: [] for key in profiles}
+    keys = list(profiles)
+    for j, key in enumerate(keys + keys[::-1]):
+        i = 4 if j < len(keys) else 5
+        activate(profiles[key])
+        sample = chart(
+            i,
+            labels[key] + " · 独立色卡",
+            0.70 + 0.265 * j / (2 * len(keys)),
+            validation,
+        )
+        z = normalize(sample, anchor, i % 2)
+        if active(rig.b) != profiles[key]:
+            raise RuntimeError("Unexpected profile change")
+        trials[key].append(z)
+        report["tests"][-1].update(profile=key, metric=err(z))
+        save()
+    means = {k: np.mean(v, axis=0) for k, v in trials.items()}
+    scores = {k: err(v) for k, v in means.items()}
+    # Prefer the user-confirmed white if the measured scores tie.
+    best = min(scores, key=lambda k: (scores[k]["loss"], k != "paper"))
+    activate(profiles[best])
+    comparison(means["paper"], means["gray"], means["after"])
+    report.update(
+        before=scores["paper"],
+        gray=scores["gray"],
+        after=scores["after"],
+        scores=scores,
+        best_profile=best,
+        drift=white_drift,
+        recommended=best == "after",
+        best_effort=sum(bool(t.get("fallback")) for t in report["tests"][first_test:]),
     )
+    save()
+    return profiles
+
+
+def review(rig, profiles):
+    check()
+    current = report["best_profile"]
+    labels = PROFILE_NAMES.copy()
+    if "original" not in profiles:
+        labels["paper"] = "原颜色"
+    count = report.get("best_effort", 0)
+    recommendation = "实测推荐  " + labels[current]
+    if count:
+        recommendation += f"  ·  {count} 组有波动"
+    if report["drift"] > 0.024:
+        recommendation += "  ·  请复核白色"
     send(
+        guide=False,
         mode="result",
-        title=status_text,
-        hint=summary,
-        detail="最终配置 · 自动校正" if selected != paper else "最终配置 · 纸白",
+        title="独立色卡误差 · 越低越好",
+        hint="切换配置对比，保存当前选项",
+        detail=recommendation,
         progress=1,
         got=3,
-        accepted=selected != paper,
-        same_paper=rig.original == paper,
+        same_paper="original" not in profiles,
+        initial_choice=current,
+        scores={k: float(v["loss"]) for k, v in report["scores"].items()},
     )
     time.sleep(1.1)
     send(stop=True)
@@ -530,22 +791,19 @@ def review(rig, paper, selected, proposed):
     while clock() - since < 1800:
         e = poll()
         cmd = e.get("cmd")
-        if cmd in ("original", "paper", "after"):
-            p = {"original": rig.original, "paper": paper, "after": proposed}[cmd]
-            rig.apply(p)
-            send(
-                detail={
-                    "original": "开始前的 ICC",
-                    "paper": "仅纸白",
-                    "after": "候选 · 未通过，仅供预览"
-                    if selected == paper
-                    else "最终配置 · 自动校正",
-                }[cmd]
-            )
-        if cmd == "keep":
+        if cmd in profiles:
+            rig.apply(profiles[cmd])
+            current = cmd
+            send(preview=current, ack=e.get("seq", 0))
+        elif cmd == "keep":
+            # The save event carries the choice too, even if a fast click coalesced a preview.
+            current = e.get("choice", current)
+            selected = profiles[current]
             rig.apply(selected)
             check()
             Path("selected.icc").write_bytes(selected.read_bytes())
+            report["choice"] = current
+            save()
             return selected
     raise TimeoutError("Review timeout")
 
@@ -562,23 +820,45 @@ def worker():
         if active(rig.b) != rig.original:
             raise RuntimeError("Initial profile changed")
         if "resume_level" not in s:
-            read(
+            ready = read(
                 "等待你准备好，取景稳定后自动开始",
                 0,
                 0,
                 "01    等待就绪",
-                "请保持手机平稳",
+                "让两张卡的中点落在圆圈内",
                 True,
             )
+        if folder.parent == STATE:
+            # A user can spend time arranging targets before opening the camera.
+            # Snapshot the original backlight at the point we actually take control.
+            current = snapshot()
+            rig.guard()
+            if current["profile"] != s["profile"]:
+                raise RuntimeError("Display profile changed before measurement")
+            s.update(brightness=current["brightness"], auto=current["auto"])
+            rig.level = list(s["brightness"])
+            Path("initial.tmp").write_text(json.dumps(s))
+            Path("initial.tmp").replace("initial.json")
+            (STATE / "latest.tmp").write_text(folder.name)
+            (STATE / "latest.tmp").replace(STATE / "latest")
+        if "resume_level" not in s:
+            gap, spread = field_gap(ready)
+            report["preflight"] = {
+                "level": rig.level[0],
+                "white": gap,
+                "spread": spread,
+            }
+            save()
         dirty = True
         paper = adjust(rig)
-        chosen, proposed = calibrate(rig, paper)
-        selected = review(rig, paper, chosen, proposed)
+        profiles = calibrate(rig, paper)
+        selected = review(rig, profiles)
         Path("result.json").write_text(
             json.dumps(
                 {
                     "state": "Saved",
                     "profile": str(selected),
+                    "choice": report["choice"],
                     "brightness": rig.level,
                     "auto": False,
                 }
@@ -599,6 +879,17 @@ if __name__ == "__main__":
         Path("result.json").write_text(
             json.dumps({"state": "Restart" if restart else "Cancelled"})
         )
+    except TimeoutError as exc:
+        log("timeout", exc)
+        Path("result.json").write_text(json.dumps({"state": "Cancelled"}))
+        send(
+            guide=False,
+            title="测量已停止",
+            hint=str(exc),
+            phase="测量已停止",
+            got=0,
+        )
+        time.sleep(1.5)
     except Exception:  # noqa: BLE001 - log failures before exiting
         traceback.print_exc()
         send(

@@ -83,8 +83,6 @@ def run_locked(args):
         prep()
         generate()
         print("Session:", folder, flush=True)
-        if not s["demo"]:
-            latest.write_text(folder.name)
         subprocess.run(
             [
                 "open",

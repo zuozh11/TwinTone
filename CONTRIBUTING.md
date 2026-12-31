@@ -9,7 +9,7 @@ Build from the repository root on macOS with Xcode Command Line Tools and uv.
 
 Tests generate local ICC fixtures and synthetic charts. They require macOS frameworks, but they never start the camera or apply a display profile. For an optical change, describe how you controlled display brightness, camera position and ambient light. Include relative measurements on held-out patches when possible.
 
-- The Cocoa host in `native/TwinTone.m` owns the windows, camera and optional video writers.
+- The Cocoa host in `native/TwinTone.m` owns the windows and camera preview.
 - `src/worker.py` coordinates brightness, paper white, fitting and review.
 - `src/displays.py` and `native/Colors.m` manage display identity and recovery.
 - `src/engine.py` and `src/icc.py` model the relative response and build the candidate profile.
