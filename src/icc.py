@@ -48,9 +48,8 @@ def profile(original, gain, name, curves=None, matrix=None):
                 ).reshape(3, n)
             ]
         ) / (2 ** (8 * w) - 1)
-    elif v:
-        if struct.unpack_from(">9I", v, 12) != (65536, 0, 65536) * 3:
-            raise ValueError("Unsupported parametric video LUT")
+    elif v and struct.unpack_from(">9I", v, 12) != (65536, 0, 65536) * 3:
+        raise ValueError("Unsupported parametric video LUT")
     y = np.array(
         [
             np.interp(X * g, X, line)
@@ -100,7 +99,7 @@ def profile(original, gain, name, curves=None, matrix=None):
         t.pop(key, None)
     header = bytearray(data[:128])
     header[24:36] = struct.pack(
-        ">6H", *datetime.datetime.now(datetime.timezone.utc).timetuple()[:6]
+        ">6H", *datetime.datetime.now(datetime.UTC).timetuple()[:6]
     )
     header[84:100] = bytes(16)
     out = header + struct.pack(">I", len(t)) + bytes(12 * len(t))

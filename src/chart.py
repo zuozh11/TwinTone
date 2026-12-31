@@ -53,4 +53,4 @@ def chart(board):
 
 if __name__ == "__main__":
     for j in range(2):
-        cv.imwrite("chart%d.png" % j, chart(j))
+        cv.imwrite(f"chart{j}.png", chart(j))

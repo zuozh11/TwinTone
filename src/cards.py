@@ -91,4 +91,4 @@ def comparison(before, after):
         cv.LINE_AA,
     )
     if not cv.imwrite("comparison.png", img):
-        raise IOError("Cannot write comparison")
+        raise OSError("Cannot write comparison")

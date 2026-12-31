@@ -119,5 +119,5 @@ if __name__ == "__main__":
         main()
     except BlockingIOError:
         sys.exit("Another TwinTone session is active.")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - command-line error boundary
         sys.exit(str(exc))

@@ -48,8 +48,8 @@ def detect(bgr, flip=False):
         if H is None or m.sum() < 10:
             continue
 
-        def proj(z):
-            return cv.perspectiveTransform(np.float32(z)[None], H)[0]
+        def proj(z, transform=H):
+            return cv.perspectiveTransform(np.float32(z)[None], transform)[0]
 
         p = proj(markers)
         c = (

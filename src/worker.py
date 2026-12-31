@@ -134,16 +134,15 @@ def read(label, index, pr, stage, detail, first=False):
         if index in (0, 1) and stage.startswith("01"):
             center = loc.mean(0) / np.array([im.shape[1], im.shape[0]])
             if abs(center[0] - 0.5) > 0.12 or abs(center[1] - 0.5) > 0.26:
-                if not seq:
-                    if clock() - last < 0.05:
-                        status(
-                            "请将两张卡的中点对准画面中心",
-                            stage,
-                            detail,
-                            pr,
-                            None,
-                            flags,
-                        )
+                if not seq and clock() - last < 0.05:
+                    status(
+                        "请将两张卡的中点对准画面中心",
+                        stage,
+                        detail,
+                        pr,
+                        None,
+                        flags,
+                    )
                 seq.clear()
                 locs.clear()
                 clips.clear()
@@ -178,13 +177,13 @@ def read(label, index, pr, stage, detail, first=False):
                 continue
             log("accepted", label, index, round(clip, 3))
             report["tests"].append(
-                dict(
-                    name=label,
-                    board=index,
-                    rgb=rgb.round(2).tolist(),
-                    clip=float(clip),
-                    time=time.time(),
-                )
+                {
+                    "name": label,
+                    "board": index,
+                    "rgb": rgb.round(2).tolist(),
+                    "clip": float(clip),
+                    "time": time.time(),
+                }
             )
             save()
             return rgb
@@ -244,13 +243,13 @@ def sync(rig):
         gray, sg = field_gap(
             read(label + "    ·    中灰", 1, pr + 0.006, stage, "取中心与全场中位数")
         )
-        item = dict(
-            level=rig.level[0],
-            white=white,
-            gray=gray,
-            spread=max(sw, sg),
-            gap=0.45 * white + 0.55 * gray,
-        )
+        item = {
+            "level": rig.level[0],
+            "white": white,
+            "gray": gray,
+            "spread": max(sw, sg),
+            "gap": 0.45 * white + 0.55 * gray,
+        }
         history.append(item)
         log("brightness", item)
         return item
@@ -298,9 +297,13 @@ def sync(rig):
             "已同步" if abs(final) < 0.022 and noise < 0.018 else "仍有差异，可重新测量"
         )
     )
-    record = dict(
-        selected=rig.level[0], samples=history, gap=final, spread=noise, state=state
-    )
+    record = {
+        "selected": rig.level[0],
+        "samples": history,
+        "gap": final,
+        "spread": noise,
+        "state": state,
+    }
     report.setdefault("brightness_runs", []).append(record)
     report["brightness"] = record
     save()
@@ -507,7 +510,7 @@ def review(rig, paper, selected, proposed):
     check()
     # Freeze brightness during ICC comparisons so A/B changes only the profile.
     status_text = "新配置通过验证" if selected != paper else "候选未通过，最终保留纸白"
-    summary = "独立色卡误差    %.2f  /  %.2f" % (
+    summary = "独立色卡误差    {:.2f}  /  {:.2f}".format(
         report["before"]["loss"],
         report["after"]["loss"],
     )
@@ -587,12 +590,12 @@ def worker():
         selected = review(rig, paper, chosen, proposed)
         Path("result.json").write_text(
             json.dumps(
-                dict(
-                    state="Saved",
-                    profile=str(selected),
-                    brightness=rig.level,
-                    auto=False,
-                )
+                {
+                    "state": "Saved",
+                    "profile": str(selected),
+                    "brightness": rig.level,
+                    "auto": False,
+                }
             )
         )
         committed = True
@@ -608,9 +611,9 @@ if __name__ == "__main__":
     except Cancel:
         restart = action.exists() and action.read_text().strip() == "restart"
         Path("result.json").write_text(
-            json.dumps(dict(state="Restart" if restart else "Cancelled"))
+            json.dumps({"state": "Restart" if restart else "Cancelled"})
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - log failures and finish both recordings
         traceback.print_exc()
         send(
             title="校色中断，请查看终端日志",

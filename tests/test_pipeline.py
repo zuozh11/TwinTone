@@ -172,7 +172,7 @@ class Fixture(unittest.TestCase):
                 self.restored = True
                 self.p = self.original
 
-        state = dict(brightness=[0.7, 0.9], record=False)
+        state = {"brightness": [0.7, 0.9], "record": False}
         r = Fake(state)
         Path("initial.json").write_text(json.dumps(state))
         self.index = 0
@@ -185,12 +185,12 @@ class Fixture(unittest.TestCase):
 
         events = iter(
             [
-                dict(cmd="white", warm=3, tint=-2, level=0.65),
-                dict(cmd="remeasure", warm=3, tint=-2),
-                dict(cmd="confirm", warm=3, tint=-2, level=0.78),
-                dict(cmd="original"),
-                dict(cmd="after"),
-                dict(cmd="keep"),
+                {"cmd": "white", "warm": 3, "tint": -2, "level": 0.65},
+                {"cmd": "remeasure", "warm": 3, "tint": -2},
+                {"cmd": "confirm", "warm": 3, "tint": -2, "level": 0.78},
+                {"cmd": "original"},
+                {"cmd": "after"},
+                {"cmd": "keep"},
             ]
         )
         with (
@@ -265,7 +265,7 @@ class Fixture(unittest.TestCase):
         for brighter in (0, 1):
             rig = DisplayPair()
 
-            def sample(*args):
+            def sample(*args, rig=rig, brighter=brighter):
                 emitted = np.array(rig.level)
                 emitted[brighter] *= 1.19
                 return np.ones((2, 24, 3)) * 160 * emitted[:, None, None]
@@ -298,7 +298,7 @@ class Fixture(unittest.TestCase):
                 shown.append(path)
 
         metrics = {"before": {"loss": 2.1}, "after": {"loss": 3.55}}
-        events = iter([dict(cmd="after"), dict(cmd="keep")])
+        events = iter([{"cmd": "after"}, {"cmd": "keep"}])
         with (
             patch.multiple(
                 worker,

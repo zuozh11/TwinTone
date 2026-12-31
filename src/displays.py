@@ -91,12 +91,12 @@ def snapshot():
     if not source.is_file():
         raise RuntimeError("Original profile is missing")
     panel = Panel(a)
-    return dict(
-        displays=[a, b],
-        brightness=[panel.level(), 1.0],
-        auto=panel.auto(),
-        profile=str(source),
-    )
+    return {
+        "displays": [a, b],
+        "brightness": [panel.level(), 1.0],
+        "auto": panel.auto(),
+        "profile": str(source),
+    }
 
 
 class Rig:
@@ -169,7 +169,7 @@ class Rig:
         ]:
             try:
                 fn()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - attempt every restoration step
                 errors.append(str(e))
         if errors:
             raise RuntimeError("Restore incomplete: " + " / ".join(errors))
